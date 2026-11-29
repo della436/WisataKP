@@ -28,3 +28,7 @@ __pycache__/
 *.log
 .ipynb_checkpoints/
 data/events/seen_events.json
+
+# Telegram private data
+data/telegram_subscribers.json
+data/events/reminder_sent.json

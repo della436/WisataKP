@@ -1,131 +1,105 @@
-# -*- coding: utf-8 -*-
-"""
-WisataKP - Telegram Bot informasi event dan destinasi wisata Kulon Progo.
-
-Menu:
-    📅 Daftar Event   : maksimal 5 event (3 akan datang, 2 hari ini)
-    🔍 Cari Event     : pencarian kata kunci, bisa diulang tanpa memilih menu
-    🏞️ Wisata         : pilih kategori, lalu ketik nama destinasi
-    ❓ Bantuan
-
-Notifikasi:
-    Scheduler (scheduler.py) berjalan di dalam bot ini: scraping tiap 6 jam
-    dan pengingat event H-1 ke semua pengguna yang menekan /start.
-
-Catatan data:
-    CSV dibaca lewat cache yang memeriksa waktu modifikasi file, sehingga
-    bila CSV diperbarui oleh proses lain (mis. scheduler scraping) bot
-    otomatis memakai data terbaru tanpa perlu restart.
-"""
+# ============================================================
+# WISATAKP TELEGRAM BOT
+# File: telegram_bot/bot.py
+# ============================================================
 
 import csv
-import importlib
 import io
+import json
 import logging
 import os
 import re
-import sys
 import unicodedata
+
+from pathlib import Path
 from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
-from html import escape, unescape
-from pathlib import Path
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import quote
 
 from telegram import (
+    Update,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     ReplyKeyboardMarkup,
-    Update,
 )
-from telegram.constants import ParseMode
-from telegram.error import BadRequest, Forbidden, NetworkError, TimedOut
+from telegram.error import Forbidden, BadRequest, NetworkError, TimedOut
 from telegram.ext import (
     Application,
-    CallbackQueryHandler,
     CommandHandler,
-    ContextTypes,
     MessageHandler,
+    CallbackQueryHandler,
+    ContextTypes,
     filters,
 )
 
-try:  # python-telegram-bot >= 21
-    from telegram import LinkPreviewOptions
+# ============================================================
+# KONFIGURASI
+# ============================================================
 
-    NO_PREVIEW = {"link_preview_options": LinkPreviewOptions(is_disabled=True)}
-except ImportError:  # python-telegram-bot 20.x
-    NO_PREVIEW = {"disable_web_page_preview": True}
+BASE_DIR = Path(__file__).resolve().parent
+PROJECT_ROOT = BASE_DIR.parent if BASE_DIR.name == "telegram_bot" else BASE_DIR
 
-try:  # opsional: membaca TELEGRAM_BOT_TOKEN dari file .env
+try:
     from dotenv import load_dotenv
-
-    load_dotenv()
+    load_dotenv(PROJECT_ROOT / ".env")
 except ImportError:
     pass
 
-
-# =========================================================
-# KONFIGURASI
-# =========================================================
-
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-
-BASE_DIR = Path(__file__).resolve().parent
-
-# Folder tempat CSV dicari (berdasarkan lokasi bot.py, bukan folder kerja).
-_SUBFOLDERS = (
-    "", "data", "data/events", "data/validated", "data/validation",
-    "data/processed", "data/destinations", "validation",
-)
-SEARCH_DIRS = [
-    root / sub
-    for root in (BASE_DIR, BASE_DIR.parent, BASE_DIR.parent.parent)
-    for sub in _SUBFOLDERS
-]
-
-# Jika beberapa file cocok, file yang paling baru diubah yang dipakai.
-EVENT_PATTERNS = ["event_valid*.csv"]
-DESTINATION_PATTERNS = [
-    "destinasi_60_final*.csv",
-    "destinasi_clean*.csv",
-    "destinasi*.csv",
-]
-
-MAX_EVENT_LIST = 5
-MAX_UPCOMING = 3  # jumlah event "akan datang" pada Daftar Event
-MAX_TODAY = 2     # jumlah event "hari ini" pada Daftar Event
-MAX_SEARCH_RESULTS = 5
-MAX_RELATED_EVENTS = 3
-MESSAGE_LIMIT = 3900  # batas aman (Telegram menolak di atas 4096 karakter)
 
 WIB = timezone(timedelta(hours=7))
 
+MAX_EVENT = 5
+MAX_DESTINATION = 5
+MAX_RELATED_EVENT = 3
+
 logging.basicConfig(
-    format="%(asctime)s | %(levelname)s | %(message)s",
     level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(message)s"
 )
-# httpx mencetak URL request yang berisi token bot
-logging.getLogger("httpx").setLevel(logging.WARNING)
-logging.getLogger("httpcore").setLevel(logging.WARNING)
-log = logging.getLogger("wisatakp")
 
+log = logging.getLogger("WisataKP")
 
-# =========================================================
-# MENU, KATEGORI, DAN MODE PERCAKAPAN
-# =========================================================
+# ============================================================
+# PATH DATA
+# ============================================================
 
-MENU_DAFTAR = "📅 Daftar Event"
-MENU_CARI = "🔍 Cari Event"
-MENU_WISATA = "🏞️ Wisata"
-MENU_BANTUAN = "❓ Bantuan"
+EVENT_CANDIDATES = [
+    PROJECT_ROOT / "data" / "events" / "event_valid.csv",
+    PROJECT_ROOT / "data" / "event_valid.csv",
+    PROJECT_ROOT / "event_valid.csv",
+    BASE_DIR / "event_valid.csv",
+]
 
-MENU = ReplyKeyboardMarkup(
-    [[MENU_DAFTAR], [MENU_CARI], [MENU_WISATA], [MENU_BANTUAN]],
+DESTINATION_CANDIDATES = [
+    PROJECT_ROOT / "data" / "processed" / "destinasi" / "destinasi_clean.csv",
+    PROJECT_ROOT / "data" / "processed" / "destinasi_clean.csv",
+    PROJECT_ROOT / "data" / "destinasi_clean.csv",
+]
+
+SUBSCRIBER_FILE = PROJECT_ROOT / "data" / "telegram_subscribers.json"
+
+# ============================================================
+# MENU
+# ============================================================
+
+MENU_EVENT = "📅 Daftar Event"
+MENU_SEARCH = "🔎 Cari Event"
+MENU_TOURISM = "🏞️ Wisata"
+MENU_NOTIFICATION = "🔔 Notifikasi"
+MENU_HELP = "ℹ️ Bantuan"
+
+MAIN_KEYBOARD = ReplyKeyboardMarkup(
+    [
+        [MENU_EVENT, MENU_SEARCH],
+        [MENU_TOURISM, MENU_NOTIFICATION],
+        [MENU_HELP],
+    ],
     resize_keyboard=True,
     input_field_placeholder="Pilih menu WisataKP",
 )
 
-KATEGORI_WISATA = [
+TOURISM_CATEGORIES = [
     "🏖️ Pantai",
     "🌿 Wisata Alam",
     "🏡 Desa Wisata",
@@ -133,1738 +107,2155 @@ KATEGORI_WISATA = [
     "⛰️ Panorama",
 ]
 
-# Mode percakapan (disimpan di context.user_data["mode"]); None = menu utama.
-MODE_SEARCH = "search"            # mengetik kata kunci event
-MODE_WISATA_MENU = "wisata_menu"  # memilih kategori wisata
-MODE_WISATA = "wisata_search"     # mengetik nama destinasi
+MODE_SEARCH_EVENT = "search_event"
+MODE_SEARCH_DESTINATION = "search_destination"
+MODE_SELECT_CATEGORY = "select_category"
 
-BACK_WORDS = {"menu", "menu utama", "kembali"}
+# ============================================================
+# WELCOME
+# ============================================================
 
-MSG_PILIH_MENU = "Silakan pilih menu yang tersedia."
-MSG_EVENT_ERROR = (
-    "⚠️ Data event sedang tidak dapat dimuat. "
-    "Silakan coba lagi beberapa saat lagi."
-)
-MSG_DESTINASI_ERROR = (
-    "⚠️ Data destinasi wisata sedang tidak dapat dimuat. "
-    "Silakan coba lagi beberapa saat lagi."
+WELCOME_TEXT = (
+    "👋 <b>Selamat datang di WisataKP!</b>\n\n"
+    "Temukan destinasi wisata dan event menarik di Kulon Progo. "
+    "Mulai jelajahi tempat wisata, cari event seru, atau dapatkan "
+    "informasi kegiatan terbaru di Kulon Progo."
 )
 
-
-# =========================================================
-# UTILITAS TEKS
-# =========================================================
-
-EMPTY_VALUES = {"", "nan", "none", "null", "-", "n/a"}
-
-EMOJI_RE = re.compile(
-    "[\U0001F000-\U0001FAFF\U0001F1E6-\U0001F1FF"
-    "\u2600-\u27BF\u2B00-\u2BFF\u200d\ufe0f]"
+HELP_TEXT = (
+    "ℹ️ <b>Bantuan WisataKP</b>\n\n"
+    "📅 <b>Daftar Event</b>\n"
+    "Lihat event mendatang, event hari ini, dan event lampau.\n\n"
+    "🔎 <b>Cari Event</b>\n"
+    "Cari event hari ini dan event lampau berdasarkan kata kunci, "
+    "nama event, atau destinasi wisata tempat event berlangsung.\n\n"
+    "🏞️ <b>Wisata</b>\n"
+    "Pilih kategori wisata, lalu ketik nama destinasi untuk melihat "
+    "alamat, Google Maps, dan event di destinasi tersebut.\n\n"
+    "🔔 <b>Notifikasi</b>\n"
+    "Aktifkan notifikasi untuk menerima pengingat otomatis "
+    "H-1 sebelum event dilaksanakan.\n\n"
+    "Kamu bisa langsung memilih menu lain kapan saja melalui "
+    "tombol menu di bawah chat."
 )
 
+SEARCH_TEXT = (
+    "🔎 <b>Cari Event</b>\n\n"
+    "Jelajahi berbagai event di Kulon Progo.\n\n"
+    "Ketik kata kunci event yang ingin dicari. Kamu juga bisa "
+    "menambahkan nama destinasi wisata tempat event berlangsung.\n\n"
+    "Coba cari: Festival, Pantai, atau Olahraga"
+)
 
-def get_value(row, candidates):
-    """Nilai pertama yang terisi dari daftar nama kolom, atau '-'."""
+MSG_EVENT_ERROR = "⚠️ Data event belum dapat dibaca."
+MSG_DESTINATION_ERROR = "⚠️ Data destinasi belum dapat dibaca."
 
-    for column in candidates:
-        value = str(row.get(column) or "").strip()
-        if value.lower() not in EMPTY_VALUES:
-            return value
-    return "-"
+# ============================================================
+# UTILITAS
+# ============================================================
 
+EMPTY_VALUES = {"", "-", "nan", "none", "null", "n/a", "na"}
 
-def normalize_text(text):
-    """Huruf kecil, tanpa aksen dan tanda baca, spasi dirapikan."""
-
-    text = unicodedata.normalize("NFKD", str(text or ""))
+def normalize(text):
+    text = str(text or "").lower()
+    text = unicodedata.normalize("NFKD", text)
     text = "".join(c for c in text if not unicodedata.combining(c))
-    text = re.sub(r"[^a-z0-9\s]", " ", text.lower())
+    text = re.sub(r"[^a-z0-9\s]", " ", text)
     return re.sub(r"\s+", " ", text).strip()
 
 
 def clean_text(text):
-    """Merapikan teks untuk tampilan: entitas HTML, markdown, emoji, spasi."""
+    text = str(text or "")
+    text = re.sub(r"<[^>]+>", " ", text)
+    text = re.sub(r"[\r\n\t]+", " ", text)
+    text = re.sub(r"\s+", " ", text)
+    return text.strip()
 
-    text = unescape(str(text or ""))
-    text = re.sub(r"[*_`#]{1,3}", "", text)
-    text = EMOJI_RE.sub("", text).replace("\xa0", " ")
-    return re.sub(r"\s+", " ", text).strip()
+
+def escape_html(text):
+    from html import escape
+    return escape(str(text or ""), quote=True)
 
 
-def shorten(text, max_length):
-    """Memotong di batas kata dan menambahkan '...' bila terpotong."""
+def shorten(text, limit=180):
+    text = clean_text(text)
 
-    if len(text) <= max_length:
+    if len(text) <= limit:
         return text
-    cut = text[:max_length].rsplit(" ", 1)[0]
-    return cut.rstrip(" .,;:–-") + "..."
+
+    shortened = text[:limit].rsplit(" ", 1)[0].strip()
+    return shortened.rstrip(".,:;") + "..."
 
 
-# =========================================================
-# PEMBACAAN DATASET
-# =========================================================
+def get_value(row, aliases, default="-"):
+    for key in aliases:
+        value = str(row.get(key, "") or "").strip()
 
-def read_csv_rows(path):
-    """Membaca CSV; mengembalikan (kolom, baris) dengan nama kolom huruf kecil."""
+        if value.lower() not in EMPTY_VALUES:
+            return value
 
+    return default
+
+
+def current_date():
+    return datetime.now(WIB).date()
+
+
+# ============================================================
+# PEMBACA CSV
+# ============================================================
+
+def read_csv_file(path):
     raw = path.read_bytes()
     text = None
-    for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
+
+    for encoding in ("utf-8-sig", "utf-8", "latin-1"):
         try:
             text = raw.decode(encoding)
             break
         except UnicodeDecodeError:
             continue
+
     if text is None:
-        raise ValueError("encoding file tidak dikenali")
+        raise ValueError("Encoding file CSV tidak dikenali.")
 
-    header = text.splitlines()[0] if text.strip() else ""
-    delimiter = max([",", ";", "\t"], key=header.count)
+    first_line = text.splitlines()[0] if text.strip() else ""
 
-    reader = csv.DictReader(io.StringIO(text, newline=""), delimiter=delimiter)
-    columns = {name.strip().lower() for name in (reader.fieldnames or []) if name}
+    delimiter = max(
+        [",", ";", "\t"],
+        key=first_line.count,
+    )
+
+    reader = csv.DictReader(
+        io.StringIO(text),
+        delimiter=delimiter,
+    )
 
     rows = []
-    for record in reader:
-        row = {
-            key.strip().lower(): value.strip()
-            for key, value in record.items()
-            if key and isinstance(value, str)
+
+    for row in reader:
+        clean_row = {
+            str(key).strip().lower(): str(value or "").strip()
+            for key, value in row.items()
+            if key
         }
-        if any(row.values()):
-            rows.append(row)
-    return columns, rows
+
+        if any(clean_row.values()):
+            rows.append(clean_row)
+
+    return rows
 
 
-class Dataset:
-    """
-    Dataset CSV dengan cache berdasarkan waktu modifikasi file.
+def find_existing_file(candidates, env_name=None):
+    if env_name:
+        custom_path = os.getenv(env_name)
 
-    load() mengembalikan list (bisa kosong bila datanya memang kosong),
-    atau None bila file tidak ditemukan / gagal dibaca. Perbedaan ini
-    mencegah bot menyatakan "tidak ditemukan" padahal datanya gagal dimuat.
-    """
+        if custom_path:
+            path = Path(custom_path).expanduser()
 
-    def __init__(self, name, env_var, patterns, required_columns, row_filter):
-        self.name = name
-        self.env_var = env_var
-        self.patterns = patterns
-        self.required_columns = required_columns
-        self.row_filter = row_filter
-        self.path = None
-        self.mtime = None
-        self.rows = None
-        self._missing_logged = False
+            if path.exists() and path.is_file():
+                return path
 
-    def find_file(self):
-        override = os.getenv(self.env_var)
-        if override:
-            path = Path(override).expanduser()
-            return path if path.is_file() else None
+    for path in candidates:
+        if path.exists() and path.is_file():
+            return path
 
-        for pattern in self.patterns:
-            matches = [
-                path
-                for folder in SEARCH_DIRS if folder.is_dir()
-                for path in folder.glob(pattern) if path.is_file()
-            ]
-            if matches:
-                return max(matches, key=lambda p: p.stat().st_mtime)
-        return None
-
-    def load(self):
-        path = self.find_file()
-
-        if path is None:
-            if not self._missing_logged:
-                log.error(
-                    "CSV %s tidak ditemukan. Pola: %s | Folder dicari: %s",
-                    self.name,
-                    ", ".join(self.patterns),
-                    ", ".join(str(d) for d in SEARCH_DIRS if d.is_dir()),
-                )
-                self._missing_logged = True
-            return self.rows  # data lama bila pernah berhasil dimuat
-
-        self._missing_logged = False
-        mtime = path.stat().st_mtime
-
-        if self.rows is not None and path == self.path and mtime == self.mtime:
-            return self.rows
-
-        try:
-            columns, all_rows = read_csv_rows(path)
-            if not columns & self.required_columns:
-                raise ValueError("kolom yang dibutuhkan tidak ditemukan (file rusak/tidak lengkap?)")
-            rows = self.row_filter(all_rows)
-        except Exception as error:  # noqa: BLE001
-            # File sedang ditulis proses lain / rusak: tetap pakai data lama.
-            log.error("Gagal membaca CSV %s (%s): %s", self.name, path, error)
-            return self.rows
-
-        self.rows, self.path, self.mtime = rows, path, mtime
-        log.info(
-            "CSV %s dimuat: %d dari %d baris | %s",
-            self.name, len(rows), len(all_rows), path,
-        )
-        return self.rows
+    return None
 
 
-def filter_valid_events(rows):
-    """Hanya event valid; baris yang ditandai duplikat dilewati."""
+# ============================================================
+# FIELD EVENT
+# ============================================================
 
-    events = []
-    for row in rows:
-        status = row.get("status_validasi", "").lower()
-        if status and not status.startswith("valid"):
-            continue
-        if "true" in (row.get("duplikat_url", "").lower(),
-                      row.get("duplikat_judul", "").lower()):
-            continue
-        events.append(row)
-    return events
-
-
-def filter_destinations(rows):
-    """Hanya destinasi yang dipertahankan pada proses validasi."""
-
-    destinations, seen = [], set()
-    for row in rows:
-        name = get_destination_name(row)
-        if name == "-":
-            continue
-
-        decision = row.get("keputusan", "").lower()
-        if decision and decision not in ("pertahankan", "keep"):
-            log.info("Destinasi dilewati (keputusan=%s): %s", decision, name)
-            continue
-
-        key = normalize_text(name)
-        if key in seen:
-            log.info("Destinasi dilewati (duplikat): %s", name)
-            continue
-        seen.add(key)
-
-        destinations.append(row)
-    return destinations
+def event_name(row):
+    return get_value(row, [
+        "nama_event",
+        "judul_event",
+        "judul",
+        "title",
+        "nama",
+    ])
 
 
-EVENTS = Dataset(
-    "event", "EVENT_CSV_PATH", EVENT_PATTERNS,
-    {"nama_event", "judul_event", "judul", "title", "nama"},
-    filter_valid_events,
+def event_date_text(row):
+    return get_value(row, [
+        "tanggal_event_ekstrak",
+        "tanggal_event",
+        "tanggal",
+        "date",
+    ])
+
+
+def event_location(row):
+    return get_value(row, [
+        "lokasi_event_ekstrak",
+        "lokasi_event",
+        "lokasi",
+        "location",
+    ])
+
+
+def event_category(row):
+    return get_value(row, [
+        "kategori_event_ekstrak",
+        "kategori_event",
+        "kategori",
+        "category",
+    ])
+
+
+def event_description(row):
+    return get_value(row, [
+        "deskripsi_event",
+        "deskripsi",
+        "description",
+        "ringkasan",
+        "summary",
+    ])
+
+
+def event_url(row):
+    url = get_value(row, [
+        "url",
+        "link",
+        "link_artikel",
+        "source_url",
+    ])
+
+    if url.startswith("http"):
+        return url
+
+    return "-"
+
+
+# ============================================================
+# FILTER EVENT TIDAK RELEVAN
+# ============================================================
+
+ADMIN_PATTERN = re.compile(
+    r"\b("
+    r"rapat koordinasi|"
+    r"rapat persiapan|"
+    r"rapat dinas|"
+    r"rapat kerja|"
+    r"evaluasi kegiatan|"
+    r"koordinasi persiapan|"
+    r"persiapan penyelenggaraan|"
+    r"kunjungan kerja|"
+    r"agenda internal|"
+    r"briefing internal|"
+    r"rapat internal"
+    r")\b",
+    re.IGNORECASE,
 )
-DESTINATIONS = Dataset(
-    "destinasi", "DESTINATION_CSV_PATH", DESTINATION_PATTERNS,
-    {"title", "nama", "nama_destinasi", "name"},
-    filter_destinations,
-)
+
+
+def is_admin_event(row):
+    title = event_name(row)
+    description = event_description(row)
+
+    # Rapat atau kegiatan internal bukan event wisata untuk pengguna.
+    return bool(
+        ADMIN_PATTERN.search(title)
+        or ADMIN_PATTERN.search(description)
+    )
 
 
 def load_events():
-    return EVENTS.load()
+    path = find_existing_file(
+        EVENT_CANDIDATES,
+        "EVENT_CSV_PATH",
+    )
+
+    if not path:
+        log.warning("File event_valid.csv tidak ditemukan.")
+        return None
+
+    try:
+        rows = read_csv_file(path)
+    except Exception:
+        log.exception("Gagal membaca file event.")
+        return None
+
+    result = []
+
+    for row in rows:
+        title = event_name(row)
+
+        if title == "-":
+            continue
+
+        # Jika kolom validasi tersedia, gunakan hanya yang valid.
+        status = row.get("status_validasi", "").strip().lower()
+
+        if status and not (
+            status == "valid"
+            or status.startswith("valid ")
+        ):
+            continue
+
+        if is_admin_event(row):
+            continue
+
+        result.append(row)
+
+    log.info("Event valid dan relevan: %s", len(result))
+    return result
+
+
+# ============================================================
+# FIELD DESTINASI
+# ============================================================
+
+def destination_name(row):
+    return get_value(row, [
+        "nama_destinasi",
+        "nama_wisata",
+        "nama",
+        "destinasi",
+        "destination_name",
+        "title",
+    ])
+
+
+def destination_location(row):
+    return get_value(row, [
+        "alamat_lengkap",
+        "alamat_destinasi",
+        "alamat",
+        "lokasi",
+        "location",
+        "kabupaten",
+        "address",
+    ])
+
+
+def destination_category(row):
+    return get_value(row, [
+        "kategori_destinasi",
+        "kategori",
+        "jenis_wisata",
+        "category",
+        "tipe",
+    ])
+
+
+def destination_description(row):
+    return get_value(row, [
+        "deskripsi_destinasi",
+        "deskripsi",
+        "description",
+        "ringkasan",
+        "detail",
+    ])
+
+
+def destination_rating(row):
+    return get_value(row, [
+        "rating",
+        "rating_destinasi",
+        "nilai_rating",
+    ])
 
 
 def load_destinations():
-    return DESTINATIONS.load()
+    path = find_existing_file(
+        DESTINATION_CANDIDATES,
+        "DESTINATION_CSV_PATH",
+    )
+
+    if not path:
+        log.warning("File destinasi tidak ditemukan.")
+        return None
+
+    try:
+        rows = read_csv_file(path)
+    except Exception:
+        log.exception("Gagal membaca file destinasi.")
+        return None
+
+    result = []
+    seen = set()
+
+    for row in rows:
+        name = destination_name(row)
+
+        if name == "-":
+            continue
+
+        key = normalize(name)
+
+        if key in seen:
+            continue
+
+        seen.add(key)
+        result.append(row)
+
+    log.info("Destinasi dimuat: %s", len(result))
+    return result
 
 
-# =========================================================
-# TANGGAL
-# =========================================================
+# ============================================================
+# TANGGAL EVENT
+# ============================================================
 
-BULAN = {
-    "januari": 1, "jan": 1, "februari": 2, "feb": 2, "maret": 3, "mar": 3,
-    "april": 4, "apr": 4, "mei": 5, "juni": 6, "jun": 6, "juli": 7, "jul": 7,
-    "agustus": 8, "agu": 8, "ags": 8, "ag": 8, "september": 9, "sep": 9,
-    "sept": 9, "oktober": 10, "okt": 10, "november": 11, "nov": 11,
+MONTHS = {
+    "januari": 1, "jan": 1,
+    "februari": 2, "feb": 2,
+    "maret": 3, "mar": 3,
+    "april": 4, "apr": 4,
+    "mei": 5,
+    "juni": 6, "jun": 6,
+    "juli": 7, "jul": 7,
+    "agustus": 8, "agu": 8, "ags": 8,
+    "september": 9, "sep": 9, "sept": 9,
+    "oktober": 10, "okt": 10,
+    "november": 11, "nov": 11,
     "desember": 12, "des": 12,
 }
-NAMA_BULAN = [
-    "Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli",
-    "Agustus", "September", "Oktober", "November", "Desember",
+
+MONTH_NAMES = [
+    "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+    "Juli", "Agustus", "September", "Oktober", "November", "Desember"
 ]
 
-_MONTH = "|".join(sorted(BULAN, key=len, reverse=True))
-ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
-RANGE_RE = re.compile(
-    rf"(\d{{1,2}})(?:\s+({_MONTH})\b)?(?:\s+(\d{{4}}))?"
-    rf"\s*(?:-|–|—|s\.?\s*/?\s*d\.?|sd|hingga|sampai|dan)\s*"
-    rf"(\d{{1,2}})\s+({_MONTH})\b\s+(\d{{4}})"
-)
-SINGLE_RE = re.compile(rf"(\d{{1,2}})\s+({_MONTH})\b\s+(\d{{4}})")
-NUMERIC_FORMATS = ("%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y")
 
+def parse_event_dates(text):
+    text = str(text or "").lower()
 
-def today():
-    """Tanggal hari ini menurut WIB."""
-    return datetime.now(WIB).date()
+    # ISO
+    iso_dates = re.findall(r"\d{4}-\d{2}-\d{2}", text)
 
+    if iso_dates:
+        parsed = []
 
-def parse_date_range(value):
-    """
-    Mengubah teks tanggal menjadi (mulai, selesai), atau (None, None).
-    Mendukung ISO, rentang ("12-14 Januari 2026"), tanggal Indonesia,
-    dan angka (dd/mm/yyyy).
-    """
+        for item in iso_dates:
+            try:
+                parsed.append(datetime.strptime(item, "%Y-%m-%d").date())
+            except ValueError:
+                pass
 
-    if not value or value == "-":
-        return None, None
+        if parsed:
+            return min(parsed), max(parsed)
 
-    text = str(value).strip().lower()
+    # 27-29 November 2026
+    range_match = re.search(
+        r"(\d{1,2})\s*[-–]\s*(\d{1,2})\s+"
+        r"([a-z]+)\s+(\d{4})",
+        text,
+    )
 
-    iso = []
-    for item in ISO_RE.findall(text):
+    if range_match:
+        d1, d2, month, year = range_match.groups()
+        month_num = MONTHS.get(month)
+
+        if month_num:
+            try:
+                return (
+                    date(int(year), month_num, int(d1)),
+                    date(int(year), month_num, int(d2)),
+                )
+            except ValueError:
+                pass
+
+    # 29 November 2026
+    matches = re.findall(
+        r"(\d{1,2})\s+([a-z]+)\s+(\d{4})",
+        text,
+    )
+
+    parsed = []
+
+    for day, month, year in matches:
+        month_num = MONTHS.get(month)
+
+        if month_num:
+            try:
+                parsed.append(
+                    date(int(year), month_num, int(day))
+                )
+            except ValueError:
+                pass
+
+    if parsed:
+        return min(parsed), max(parsed)
+
+    # 29-11-2026 atau 29/11/2026
+    for fmt in ("%d-%m-%Y", "%d/%m/%Y"):
         try:
-            iso.append(datetime.strptime(item, "%Y-%m-%d").date())
+            parsed_date = datetime.strptime(text.strip(), fmt).date()
+            return parsed_date, parsed_date
         except ValueError:
             pass
-    if iso:
-        return min(iso), max(iso)
-
-    match = RANGE_RE.search(text)
-    if match:
-        d1, m1, y1, d2, m2, y2 = match.groups()
-        try:
-            end = date(int(y2), BULAN[m2], int(d2))
-            start = date(int(y1 or y2), BULAN[m1 or m2], int(d1))
-            if start <= end:
-                return start, end
-        except (ValueError, KeyError):
-            pass
-
-    singles = []
-    for d, m, y in SINGLE_RE.findall(text):
-        try:
-            singles.append(date(int(y), BULAN[m], int(d)))
-        except ValueError:
-            pass
-    if singles:
-        return min(singles), max(singles)
-
-    for fmt in NUMERIC_FORMATS:
-        try:
-            parsed = datetime.strptime(text, fmt).date()
-            return parsed, parsed
-        except ValueError:
-            continue
 
     return None, None
 
 
-def format_date_indonesia(start, end=None):
-    """Contoh: '29 November 2026' atau '27–29 November 2026'."""
+def get_event_range(row):
+    return parse_event_dates(event_date_text(row))
 
-    if start is None:
+
+def format_event_date(start, end=None):
+    if not start:
         return "Tanggal belum tersedia"
-    if end is None or end == start:
-        return f"{start.day} {NAMA_BULAN[start.month - 1]} {start.year}"
 
-    if (start.month, start.year) == (end.month, end.year):
-        return f"{start.day}–{end.day} {NAMA_BULAN[end.month - 1]} {end.year}"
-    if start.year == end.year:
+    if not end or start == end:
+        return f"{start.day} {MONTH_NAMES[start.month - 1]} {start.year}"
+
+    if start.month == end.month and start.year == end.year:
         return (
-            f"{start.day} {NAMA_BULAN[start.month - 1]} – "
-            f"{end.day} {NAMA_BULAN[end.month - 1]} {end.year}"
+            f"{start.day}–{end.day} "
+            f"{MONTH_NAMES[start.month - 1]} {end.year}"
         )
+
     return (
-        f"{start.day} {NAMA_BULAN[start.month - 1]} {start.year} – "
-        f"{end.day} {NAMA_BULAN[end.month - 1]} {end.year}"
+        f"{start.day} {MONTH_NAMES[start.month - 1]} "
+        f"– {end.day} {MONTH_NAMES[end.month - 1]} {end.year}"
     )
 
 
-# =========================================================
-# HELPER DATA EVENT
-# =========================================================
+def event_status(row, today=None):
+    today = today or current_date()
 
-def get_event_name(row):
-    return get_value(row, ["nama_event", "judul_event", "judul", "title", "nama"])
+    start, end = get_event_range(row)
 
+    if not start:
+        return "unknown"
 
-def get_event_date(row):
-    return get_value(row, [
-        "tanggal_event_ekstrak", "tanggal_event", "tanggal", "date",
-    ])
+    end = end or start
 
+    if end < today:
+        return "past"
 
-def get_event_location(row):
-    return get_value(row, [
-        "lokasi_event_ekstrak", "lokasi_event", "lokasi", "location",
-    ])
+    if start <= today <= end:
+        return "today"
 
+    if start > today:
+        return "upcoming"
 
-def get_event_category(row):
-    return get_value(row, [
-        "kategori_event_ekstrak", "kategori_event", "kategori", "category",
-    ])
+    return "unknown"
 
 
-def get_event_description(row):
-    return get_value(row, [
-        "deskripsi_event", "ringkasan", "deskripsi", "summary", "description",
-    ])
+# ============================================================
+# JUDUL EVENT
+# ============================================================
+
+# Singkatan yang harus tetap huruf besar saat judul diambil dari URL
+UPPER_WORDS = {"muri", "mff", "hpn", "smp", "coe", "wwi", "yrki", "sd"}
+
+# Kata sambung yang tetap huruf kecil di tengah judul
+SMALL_WORDS = {"di", "dan", "ke", "dari", "untuk", "yang", "dengan", "atau", "pada", "ing"}
 
 
-def get_event_url(row):
-    url = get_value(row, ["url", "link", "link_artikel", "source_url"])
-    return url if url.lower().startswith(("http://", "https://")) else "-"
-
-
-# =========================================================
-# TAMPILAN EVENT: JUDUL, LOKASI, DESKRIPSI
-# (hanya mengubah tampilan, data CSV tidak diubah)
-# =========================================================
-
-REGION = r"(?:kab(?:upaten)?\.?\s*)?kulon\s*progo"
-LEADING_REGION_RE = re.compile(
-    rf"^\s*[\(\[]?\s*{REGION}\s*[\)\]]?\s*[-–—:|,]\s*", re.IGNORECASE
-)
-TRAILING_SITE_RE = re.compile(
-    rf"\s*[|–—-]\s*(?:{REGION}|pemerintah kabupaten kulon progo|"
-    r"pemkab kulon progo|portal\b.*|[\w.-]+\.(?:go\.id|co\.id|com|id))\s*$",
-    re.IGNORECASE,
-)
-DATELINE_RE = re.compile(
-    r"^\s*[A-Za-z .]{3,40},\s*\d{1,2}\s+[A-Za-z]+\s+\d{4}\s*[-–—:]\s*"
-)
-PEMKAB_RE = re.compile(r"pemerintah\s+kabupaten\s+kulon\s*progo", re.IGNORECASE)
-TIME_AGO_RE = re.compile(
-    r"\s+\d+\s+(?:\d+\s+)?(?:detik|menit|jam|hari|minggu|bulan|tahun)"
-    r"\s+yang\s+lalu.*$",
-    re.IGNORECASE,
-)
-SMALL_WORDS = {
-    "di", "dan", "yang", "ke", "dari", "untuk", "dengan", "pada", "atau",
-    "serta", "ing", "dalam", "oleh", "bagi", "hingga", "sampai", "se",
-}
-
-
-def _slug_words(url):
-    """Kata-kata pada slug URL artikel (memuat judul lengkap), atau None."""
+def title_from_url(row):
+    url = event_url(row)
 
     if url == "-":
-        return None
-    slug = unquote(urlparse(url).path.rstrip("/").rsplit("/", 1)[-1])
-    slug = re.sub(r"\.(?:html?|php)$", "", slug, flags=re.IGNORECASE)
-    words = [w for w in slug.split("-") if w]
-    if len(words) < 2 or sum(c.isalpha() for c in slug) < 6:
-        return None
-    return words
+        return ""
 
+    # Ambil bagian terakhir URL, contoh: "festival-paralayang-2026"
+    slug = url.split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+    words = [w for w in re.split(r"[-_]+", slug) if w]
 
-def _casing_map(row):
-    """Singkatan (YRKI, KPHM, CoE) dari teks asli, untuk judul dari slug."""
+    result = []
 
-    text = clean_text(" ".join([
-        row.get("judul", ""), row.get("ringkasan", ""),
-        row.get("deskripsi_event", ""),
-    ]))
-    words = re.findall(r"[A-Za-z][A-Za-z0-9]*", text)
-    plain = {w.lower() for w in words if w in (w.lower(), w.capitalize())}
+    for index, word in enumerate(words):
+        if word.lower() in UPPER_WORDS:
+            result.append(word.upper())
 
-    mapping = {}
-    for word in words:
-        lower = word.lower()
-        if lower in ("kulon", "progo") or lower in plain:
-            continue
-        if (word.isupper() and 2 <= len(word) <= 6) or re.search(r"[a-z][A-Z]", word):
-            mapping.setdefault(lower, word)
-    return mapping
+        elif index > 0 and word.lower() in SMALL_WORDS:
+            result.append(word.lower())
 
-
-def _title_from_slug(row):
-    words = _slug_words(get_event_url(row))
-    if not words:
-        return None
-
-    casing = _casing_map(row)
-
-    # Kata yang menempel pada slug dipisah memakai judul asli,
-    # mis. "sambanggoyear" -> "Sambanggo" + "Year".
-    fragment = clean_text(row.get("judul", "")).split("...")[0]
-    original = [t for t in re.split(r"[\s,;:/()]+", fragment) if t]
-    pairs = {(a + b).lower(): (a, b) for a, b in zip(original, original[1:])}
-    known = {t.lower() for t in original}
-
-    expanded = []
-    for word in words:
-        if word not in known and word in pairs:
-            expanded.extend(pairs[word])
         else:
-            expanded.append(word)
+            result.append(word.capitalize())
 
-    parts, skip = [], False
-    for index, word in enumerate(expanded):
-        if skip:
-            skip = False
-            continue
-        lower = word.lower()
-        following = expanded[index + 1] if index + 1 < len(expanded) else ""
-
-        if re.fullmatch(r"\d{1,2}", word) and re.fullmatch(r"\d{1,2}", following):
-            parts.append(f"{word}–{following}")  # "3 4 mei" -> "3–4 Mei"
-            skip = True
-        elif lower in casing:
-            parts.append(casing[lower])
-        elif index > 0 and lower in SMALL_WORDS:
-            parts.append(lower)
-        else:
-            parts.append(word[:1].upper() + word[1:].lower())
-
-    # Nama inti kegiatan biasanya berakhir pada tahun penyelenggaraan.
-    for index, token in enumerate(parts):
-        if index >= 2 and re.fullmatch(r"20\d{2}", token):
-            return " ".join(parts[:index + 1])
-    return " ".join(parts)
+    return " ".join(result)
 
 
-def _title_from_name(row):
-    """Cadangan bila URL tidak memuat slug judul."""
+def short_event_title(row):
+    title = clean_text(event_name(row))
 
-    name = clean_text(get_event_name(row))
-    if name in ("", "-"):
-        return None
+    if title == "-":
+        return "Event Kulon Progo"
 
-    name = name.split("...")[0]  # "<judul terpotong>... <isi artikel>"
-    name = TIME_AGO_RE.sub("", name)
-    for _ in range(2):
-        name = LEADING_REGION_RE.sub("", name)
-        name = TRAILING_SITE_RE.sub("", name)
-    name = name.strip(" -–—|:,")
-    return name.title() if name.isupper() else name
+    # Judul hasil scraping sering terpotong ("..."),
+    # maka judul lengkap diambil dari URL artikel.
+    if re.search(r"\.\.\.|…", title[:90]):
+        title = title_from_url(row) or title
 
+    # Normalisasi spasi
+    title = re.sub(r"\s+", " ", title).strip()
 
-# Judul berita sering berbentuk kalimat: "<pelaku> <kata kerja> <nama event>
-# <kata kerja> ...". Hanya nama event yang ditampilkan.
-LEAD_VERBS = (
-    r"meriahkan|memeriahkan|ramaikan|meramaikan|gelar|menggelar|luncurkan|"
-    r"meluncurkan|buka|membuka|tandai|menandai|sambut|menyambut|hadirkan|"
-    r"menghadirkan|sukseskan|menyukseskan|resmikan|meresmikan"
-)
-LEAD_VERB_RE = re.compile(rf"^(?:\S+\s+){{1,5}}?(?:{LEAD_VERBS})\s+(?=\S+\s+\S)", re.IGNORECASE)
-TRAIL_VERB_RE = re.compile(
-    r"\s+(?:perkuat|memperkuat|tingkatkan|meningkatkan|untuk|guna|demi|"
-    r"dalam\s+rangka|sebagai|dengan|yang)\b.*$",
-    re.IGNORECASE,
-)
+    # Hapus prefix wilayah
+    title = re.sub(
+        r"^(?:KULON PROGO|KABUPATEN KULON PROGO)\s*(?:–|—|-|:)\s*",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    )
 
+    # Hapus prefix instansi
+    title = re.sub(
+        r"^(?:Pemkab Kulon Progo|Dinas Pariwisata Kulon Progo)\s*(?:–|—|-|:)\s*",
+        "",
+        title,
+        flags=re.IGNORECASE,
+    )
 
-def core_title(name):
-    """'Ribuan Pelari Meriahkan Kulon Progo Half Marathon 2026' -> 'Kulon Progo Half Marathon 2026'."""
+    # Ambil nama event setelah kata "meriahkan"
+    # Hanya jika "meriahkan" muncul di awal judul (maksimal 3 kata sebelumnya),
+    # contoh: "Ribuan Pelari Meriahkan Half Marathon"
+    match = re.search(
+        r"^(?:\S+\s+){0,3}?meriahkan\s+(.+)",
+        title,
+        flags=re.IGNORECASE,
+    )
 
-    match = LEAD_VERB_RE.match(name)
     if match:
-        name = name[match.end():]
+        title = match.group(1).strip()
 
-    cut = TRAIL_VERB_RE.sub("", name).strip()
-    if len(cut.split()) >= 2:  # jangan sampai judul tinggal satu kata
-        name = cut
+    # Hapus informasi berita setelah separator wilayah
+    title = re.split(
+        r"\s+(?:KULON PROGO|Kabupaten Kulon Progo)\s*(?:–|—|-|:)\s*",
+        title,
+        maxsplit=1,
+        flags=re.IGNORECASE,
+    )[0]
 
-    words = name.split()
-    while words and words[-1].lower() in SMALL_WORDS:
-        words.pop()
-    return " ".join(words) or name
+    # Hapus frasa berita yang sering muncul
+    news_patterns = [
+        r"\s*[–—-]\s*(?:Menjelang|Dalam rangka|Sebagai bagian dari|"
+        r"Untuk memeriahkan|Kesenian tradisional|Ribuan|Pemerintah).*",
+        r"\s+(?:turut memeriahkan|menjelang pelaksanaan|dalam rangka).*",
+    ]
 
+    for pattern in news_patterns:
+        title = re.sub(
+            pattern,
+            "",
+            title,
+            flags=re.IGNORECASE,
+        )
 
-def get_display_title(row):
-    """Judul ringkas berupa nama inti kegiatan, bukan judul berita panjang."""
+    # Hilangkan tanda baca di ujung
+    title = title.strip(" –—-:.")
 
-    name = _title_from_slug(row) or _title_from_name(row)
-    if not name:
-        return "Event Wisata"
+    # Rapikan spasi
+    title = re.sub(r"\s+", " ", title).strip()
 
-    name = core_title(PEMKAB_RE.sub("Pemkab Kulon Progo", name))
+    # Batas panjang judul
+    if len(title) > 70:
+        title = shorten(title, 67)
 
-    if len(name) > 60:
-        kept = []
-        for word in name.split():
-            if len(" ".join(kept + [word])) > 56:
-                break
-            kept.append(word)
-        while kept and kept[-1].lower() in SMALL_WORDS:
-            kept.pop()
-        name = " ".join(kept) + "..."
-    return name or "Event Wisata"
+    return title or "Event Kulon Progo"
 
+# ============================================================
+# DESKRIPSI EVENT
+# ============================================================
 
-LOCATION_CUT_RE = re.compile(
-    r"[\s,;]+(?:berhasil|akan|ini|itu|yang|sudah|telah|dengan|kegiatan|"
-    r"untuk|dalam|pada|serta|kemudian|bertujuan|dimeriahkan|terselenggara|"
-    r"menjadi|digelar|terdapat|salah\s+satu|dilaksanakan|diselenggarakan|"
-    r"melaksanakan|menggelar)\b.*$",
-    re.IGNORECASE,
-)
-ADMIN_LABEL_RE = re.compile(
-    r"\b(?:kalurahan|kelurahan|kapanewon|kecamatan|padukuhan|dusun)\s+", re.IGNORECASE
-)
-REGION_ONLY_RE = re.compile(
-    r"(?:kab(?:upaten)?\.?\s*)?kulon\s*progo|(?:d\.?i\.?\s*)?yogyakarta|diy", re.IGNORECASE
-)
-TRAILING_REGION_RE = re.compile(
-    r"(?<!Pemkab)\s+(?:kab(?:upaten)?\.?\s+)?kulon\s*progo\s*$", re.IGNORECASE
-)
-DAY_NAMES = r"(?:senin|selasa|rabu|kamis|jumat|jum'at|sabtu|minggu)"
-MONTH_NAMES = r"(?:" + "|".join(m.lower() for m in NAMA_BULAN) + r")"
+def short_event_description(row):
+    description = clean_text(event_description(row))
 
+    if description == "-":
+        return "Informasi event belum tersedia."
 
-def _is_date_part(part):
-    part = part.strip().lower()
-    return bool(
-        re.fullmatch(DAY_NAMES, part)
-        or re.search(r"\d{1,2}/\d{1,2}/\d{2,4}", part)
-        or re.search(rf"\b\d{{1,2}}\b.*\b{MONTH_NAMES}\b", part)
-        or re.fullmatch(rf"{MONTH_NAMES}(?:\s+\d{{4}})?", part)
+    # Hilangkan awalan berita berupa wilayah
+    description = re.sub(
+        r"^(?:KULON PROGO|KABUPATEN KULON PROGO)\s*(?:–|—|-|:)\s*",
+        "",
+        description,
+        flags=re.IGNORECASE,
     )
 
-
-def get_display_location(row):
-    """
-    Lokasi yang dirapikan. Hasil ekstraksi sering memuat sisa kalimat,
-    tanggal, atau terpotong; bagian tersebut dibuang hanya pada tampilan.
-    """
-
-    original = PEMKAB_RE.sub("Pemkab Kulon Progo", clean_text(get_event_location(row)))
-    if not original:
-        return "Lokasi belum tersedia"
-
-    text = re.sub(
-        r"^(?:bertempat\s+di|lokasi\s*:?|di)\s+", "", original, flags=re.IGNORECASE
+    # Hilangkan nama instansi di awal deskripsi
+    description = re.sub(
+        r"^(?:Dinas Pariwisata Kabupaten Kulon Progo|"
+        r"Dinas Pariwisata Kulon Progo|"
+        r"Pemerintah Kabupaten Kulon Progo|"
+        r"Pemkab Kulon Progo)\s*(?:–|—|-|:)\s*",
+        "",
+        description,
+        flags=re.IGNORECASE,
     )
-    text = re.sub(r"\([^)]*\d[^)]*\)", "", text)  # (12/4/2025), (500m)
-    text = re.sub(r"\([^)]*$", "", text)          # kurung terpotong
 
-    cut = LOCATION_CUT_RE.sub("", text)
-    was_cut = cut != text
+    # Bersihkan jika prefix wilayah muncul kembali di awal
+    description = re.sub(
+        r"^Kulon Progo\s*(?:–|—|-|:)\s*",
+        "",
+        description,
+        flags=re.IGNORECASE,
+    )
 
-    parts, seen = [], set()
-    for part in re.split(r"\s*,\s*", cut.strip(" ,;")):
-        key = normalize_text(part)
-        if key and key not in seen and not _is_date_part(part):
-            seen.add(key)
-            parts.append(part.strip())
+    # Rapikan spasi
+    description = re.sub(r"\s+", " ", description).strip()
 
-    # Data lokasi sering terpotong di akhir: buang bagian terakhir yang tak utuh.
-    if len(parts) > 1 and ((len(original) >= 80 and not was_cut) or len(parts[-1]) <= 4):
-        parts.pop()
+    # Pisahkan deskripsi menjadi kalimat
+    sentences = re.split(r"(?<=[.!?])\s+", description)
 
-    # Dipertajam: buang label wilayah (Kalurahan, Kapanewon) dan nama
-    # kabupaten yang sudah pasti Kulon Progo; sisakan venue + area saja.
-    sharp = []
-    for part in parts:
-        part = ADMIN_LABEL_RE.sub("", part).strip()
-        if REGION_ONLY_RE.fullmatch(part):
+    result = ""
+
+    # Ambil kalimat yang informatif, maksimal 220 karakter
+    for sentence in sentences:
+        sentence = sentence.strip()
+
+        if not sentence:
             continue
-        part = TRAILING_REGION_RE.sub("", part).strip()
-        if part:
-            sharp.append(part)
-    parts = sharp or parts
 
-    parts = [p.title() if p.islower() else p[:1].upper() + p[1:] for p in parts]
-    return shorten(", ".join(parts[:3]) or original, 100)
-
-
-def clean_description(text):
-    """Membuang tautan, emoji, markdown, dan boilerplate berita di awal."""
-
-    if not text or text == "-":
-        return ""
-
-    text = re.sub(r"https?://\S+", "", clean_text(text))
-    text = re.sub(r"\s+", " ", text).strip()
-
-    for _ in range(2):
-        text = DATELINE_RE.sub("", text)
-        text = LEADING_REGION_RE.sub("", text)
-
-    text = re.sub(r"\bbaca juga\b.*$", "", text, flags=re.IGNORECASE)
-    return PEMKAB_RE.sub("Pemkab Kulon Progo", text).strip()
-
-
-# Tanggal dan lokasi sudah tampil di baris sendiri, jadi tidak diulang
-# di deskripsi supaya ruangnya dipakai untuk isi acara.
-DAY_DATE_RE = re.compile(
-    rf"\s*(?:pada\s+)?(?:hari\s+)?{DAY_NAMES}?\s*\(\s*\d{{1,2}}[/-]\d{{1,2}}[/-]\d{{2,4}}\s*\)",
-    re.IGNORECASE,
-)
-# "..., bertempat di X" dan "..., yang digelar di X" dibuang seluruhnya.
-FULL_DATE_RE = re.compile(
-    rf"\s*(?:pada\s+)?(?:hari\s+)?(?:{DAY_NAMES},?\s*)?\d{{1,2}}\s+{MONTH_NAMES}\s+\d{{4}}\s*,?",
-    re.IGNORECASE,
-)
-VENUE_TAIL_RE = re.compile(
-    r",?\s*(?:(?:yang\s+)?(?:bertempat|berlokasi)|yang\s+(?:digelar|dilaksanakan|"
-    r"diselenggarakan|berlangsung))\s+di\b.*$",
-    re.IGNORECASE,
-)
-# "konferensi pers digelar di X" -> "konferensi pers digelar" (kata kerja dipertahankan).
-VENUE_VERB_RE = re.compile(
-    r"\b(digelar|dilaksanakan|diselenggarakan|berlangsung)\s+di\b.*$", re.IGNORECASE
-)
-
-
-def first_sentences(text, max_length, enough=70):
-    """Kalimat pertama; kalimat berikutnya ditambah bila masih pendek."""
-
-    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text) if s.strip()]
-    if not sentences:
-        return ""
-
-    result = sentences[0]
-    for sentence in sentences[1:]:
-        if len(result) >= enough or len(result) + 1 + len(sentence) > max_length:
+        if len(result) + len(sentence) > 220:
             break
-        result += " " + sentence
-    return result
 
+        result = (result + " " + sentence).strip()
 
-def shorten_description(text, max_length=160, empty="Informasi event belum tersedia."):
-    """Ringkasan satu kalimat berisi apa dan siapa, tanpa tanggal/lokasi."""
+        if len(result) >= 120:
+            break
 
-    text = clean_description(text)
-    text = re.sub(r"\bKabupaten\s+Kulon\s*Progo\b", "Kulon Progo", text)
-    text = re.sub(r"\s+([.,;!?])", r"\1", FULL_DATE_RE.sub(" ", DAY_DATE_RE.sub("", text)))
-
-    result = first_sentences(text, max_length)
+    # Jika tidak ada kalimat yang berhasil diambil
     if not result:
-        return empty
+        result = shorten(description, 220)
 
-    trimmed = VENUE_TAIL_RE.sub("", result).rstrip(" ,;")
-    if trimmed == result:
-        trimmed = VENUE_VERB_RE.sub(r"\1", result).rstrip(" ,;")
-    if len(trimmed) >= 40:
-        result = trimmed
+    return shorten(result, 220)
+# ============================================================
+# FORMAT EVENT
+# ============================================================
 
-    if len(result) > max_length:
-        # Lebih baik berhenti di koma/titik koma daripada di tengah frasa.
-        window = result[:max_length]
-        cut = max(window.rfind(", "), window.rfind("; "))
-        result = window[:cut] if cut >= max_length * 0.5 else shorten(result, max_length)
+def event_emoji(row):
+    text = normalize(
+        event_category(row) + " " + event_name(row)
+    )
 
-    result = re.sub(r"\s+", " ", result).strip()
-    result = re.sub(r"[,;]+\s*\.", ".", result)  # "Kulon Progo,." -> "Kulon Progo."
+    if any(x in text for x in ["musik", "konser", "festival"]):
+        return "🎶"
 
-    if not result.endswith((".", "!", "?", "…")):
-        result += "."
-    return result
+    if any(x in text for x in ["lari", "marathon", "olahraga"]):
+        return "🏃"
 
+    if any(x in text for x in ["budaya", "seni", "tradisi"]):
+        return "🎭"
 
-# =========================================================
-# STATUS & EMOJI EVENT
-# =========================================================
-
-UPCOMING, TODAY, YESTERDAY, PAST, UNDATED = (
-    "upcoming", "today", "yesterday", "past", "undated"
-)
-
-STATUS_LABEL = {
-    UPCOMING: "🟢 Akan Datang",
-    TODAY: "🟡 Hari Ini",
-    YESTERDAY: "🔴 Kemarin",
-    PAST: "⚪ Lampau",
-    UNDATED: "⚪ Informasi tanggal",
-}
-
-
-def get_event_status(row, now):
-    """Mengembalikan (status, tanggal_mulai, tanggal_selesai)."""
-
-    start, end = parse_date_range(get_event_date(row))
-
-    if start is None:
-        return UNDATED, None, None
-    if start > now:
-        return UPCOMING, start, end
-    if end >= now:
-        return TODAY, start, end  # berlangsung hari ini (termasuk multi-hari)
-    if end == now - timedelta(days=1):
-        return YESTERDAY, start, end
-    return PAST, start, end
-
-
-# Urutan penting: aturan yang lebih spesifik ditaruh di atas.
-# Setiap kata dicocokkan dari awal kata (regex), jadi "seni\b" tidak cocok "senin".
-EMOJI_RULES = [
-    ("🏮", ["lampion"]),
-    ("🌅", ["sunset", "senja", "sunrise"]),
-    ("🏃", ["lari", "pelari", "marathon", "maraton", "running"]),
-    ("🚴", ["sepeda", "gowes", "cycling"]),
-    ("🪁", ["layang"]),
-    ("🎣", ["mancing", "pancing"]),
-    ("🎶", ["musik", "konser", "dangdut", "campursari"]),
-    ("🎭", ["tari", "teater", "wayang", "ketoprak", "kesenian", "bendrong",
-            "jathilan", "karawitan", r"seni\b", "budaya"]),
-    ("🤝", ["rapat", "rakor", "koordinasi", "konferensi", "sosialisasi", "audiensi"]),
-    ("📱", ["digital", "aplikasi", "teknologi", r"gora\b", r"pay\b"]),
-    ("🎓", ["seminar", "workshop", "pelatihan", "bimtek", "diklat"]),
-    ("🏆", ["lomba", "kejuaraan", "turnamen", "kompetisi", "juara"]),
-    ("🍜", ["kuliner", "makanan", "food", "bazar"]),
-    ("🛍️", ["pasar", "expo", "pameran", "umkm"]),
-    ("🌱", ["tanam", "bibit", "tani", "panen", "tuk tumuwuh"]),
-    ("🏖️", ["pantai", "laut", "bahari"]),
-    ("🏅", ["sport", "olahraga"]),
-    ("🎪", ["festival", "karnaval", "pawai"]),
-]
-
-
-def get_event_emoji(row):
-    # Judul diutamakan; kategori (sering "budaya, seni, hiburan" untuk
-    # hampir semua event) hanya dipakai bila judul tidak cocok aturan apa pun.
-    for source in (get_display_title(row), get_event_category(row)):
-        text = normalize_text(source)
-        for emoji, words in EMOJI_RULES:
-            if re.search(r"(?<![a-z0-9])(?:" + "|".join(words) + ")", text):
-                return emoji
     return "🎉"
 
 
-def dedupe_events(events):
-    """Membuang event ganda (judul ringkas dan tanggal sama)."""
+def format_event(row, show_url=True):
+    start, end = get_event_range(row)
 
-    seen, result = set(), []
+    title = short_event_title(row)
+    date_text = format_event_date(start, end)
+    location = clean_text(event_location(row))
+    description = short_event_description(row)
+
+    if location == "-":
+        location = "Lokasi belum tersedia"
+
+    text = (
+        f"{event_emoji(row)} <b>{escape_html(title)}</b>\n\n"
+        f"📅 {escape_html(date_text)}\n"
+        f"📍 {escape_html(location)}\n\n"
+        f"{escape_html(description)}"
+    )
+
+    url = event_url(row)
+
+    if show_url and url != "-":
+        text += (
+            f"\n\n🔗 <a href=\"{escape_html(url)}\">"
+            "Informasi selengkapnya</a>"
+        )
+
+    return text
+
+
+
+# ============================================================
+# DAFTAR EVENT
+# ============================================================
+
+def categorize_events(events):
+    today = current_date()
+
+    upcoming = []
+    today_events = []
+    past = []
+
     for row in events:
-        key = (normalize_text(get_display_title(row)), normalize_text(get_event_date(row)))
-        if key not in seen:
-            seen.add(key)
-            result.append(row)
-    return result
+        status = event_status(row, today)
 
+        if status == "upcoming":
+            upcoming.append(row)
 
-# =========================================================
-# FORMAT PESAN EVENT (dipakai oleh Daftar Event, Cari Event,
-# dan event terkait destinasi agar tampilannya konsisten)
-# =========================================================
+        elif status == "today":
+            today_events.append(row)
 
-SEPARATOR = "\n\n━━━━━━━━━━━━━━\n\n"
+        elif status == "past":
+            past.append(row)
 
-
-def format_event_card(row, now):
-    status, start, end = get_event_status(row, now)
-
-    title = escape(get_display_title(row))
-    location = escape(get_display_location(row))
-    description = escape(shorten_description(get_event_description(row)))
-    tanggal = escape(format_date_indonesia(start, end))
-
-    message = (
-        f"<b>{STATUS_LABEL[status]}</b>\n"
-        f"{get_event_emoji(row)} <b>{title}</b>\n"
-        f"📅 {tanggal}\n"
-        f"📍 {location}\n"
-        f"{description}\n"
+    # Event akan datang: urut dari tanggal terdekat
+    upcoming.sort(
+        key=lambda row: get_event_range(row)[0] or date.max
     )
 
-    url = get_event_url(row)
-    if url != "-":
-        message += f"🔗 <a href=\"{escape(url, quote=True)}\">Baca selengkapnya</a>"
-
-    return message.rstrip()
-
-
-def build_messages(header, blocks, footer=""):
-    """Menyusun pesan; dipecah bila melebihi batas panjang Telegram."""
-
-    messages, current = [], header
-
-    for index, block in enumerate(blocks):
-        piece = block + (SEPARATOR if index < len(blocks) - 1 else "")
-        if len(current) + len(piece) > MESSAGE_LIMIT and current.strip():
-            messages.append(current.rstrip())
-            current = ""
-        current += piece
-
-    if footer:
-        if len(current) + len(footer) > MESSAGE_LIMIT:
-            messages.append(current.rstrip())
-            current = ""
-        current += footer
-
-    if current.strip():
-        messages.append(current.rstrip())
-    return messages
-
-
-# =========================================================
-# LOGIKA DAFTAR EVENT & PENCARIAN EVENT
-# =========================================================
-
-def build_event_list(events, now):
-    """
-    Maksimal 5 event: 2 hari ini + 3 akan datang (hari ini ditampilkan
-    lebih dulu). Slot kosong diisi event akan datang lain, lalu yang sudah
-    lewat. Tanpa pagination.
-    """
-
-    groups = {UPCOMING: [], TODAY: [], YESTERDAY: [], PAST: []}
-    for row in dedupe_events(events):
-        status, start, end = get_event_status(row, now)
-        if status != UNDATED:
-            groups[status].append((start, end, row))
-
-    groups[UPCOMING].sort(key=lambda item: item[0])
-    groups[TODAY].sort(key=lambda item: item[0])
-    groups[YESTERDAY].sort(key=lambda item: get_display_title(item[2]).lower())
-    groups[PAST].sort(key=lambda item: item[1], reverse=True)
-
-    rows = {status: [item[2] for item in items] for status, items in groups.items()}
-
-    selected = rows[TODAY][:MAX_TODAY] + rows[UPCOMING][:MAX_UPCOMING]
-    chosen = {id(row) for row in selected}
-
-    leftovers = (
-        rows[UPCOMING][MAX_UPCOMING:] + rows[TODAY][MAX_TODAY:]
-        + rows[YESTERDAY] + rows[PAST]
-    )
-    for row in leftovers:
-        if len(selected) >= MAX_EVENT_LIST:
-            break
-        if id(row) not in chosen:
-            selected.append(row)
-            chosen.add(id(row))
-
-    return selected[:MAX_EVENT_LIST]
-
-
-def search_events(events, keyword, now):
-    """
-    Cocok bila semua kata kunci ada pada judul, tanggal, lokasi, kategori,
-    atau deskripsi. Jika tidak ada yang cocok penuh, ditampilkan yang
-    cocok sebagian terbanyak.
-    """
-
-    tokens = normalize_text(keyword).split()
-    if not tokens:
-        return []
-
-    indexed = []
-    for row in dedupe_events(events):
-        status, start, end = get_event_status(row, now)
-        text = normalize_text(" ".join([
-            get_display_title(row),
-            get_event_date(row),
-            format_date_indonesia(start, end),
-            get_event_location(row),
-            get_event_category(row),
-            get_event_description(row),
-        ]))
-        indexed.append((row, status, start, end, text))
-
-    hits = [item for item in indexed if all(t in item[4] for t in tokens)]
-
-    if not hits and len(tokens) > 1:
-        scores = [(sum(t in item[4] for t in tokens), item) for item in indexed]
-        best = max((score for score, _ in scores), default=0)
-        if best:
-            hits = [item for score, item in scores if score == best]
-
-    def order(item):
-        _, status, start, end, _ = item
-        if status in (TODAY, UPCOMING):
-            return (0, start.toordinal())
-        if status in (YESTERDAY, PAST):
-            return (1, -end.toordinal())
-        return (2, 0)
-
-    return [item[0] for item in sorted(hits, key=order)]
-
-
-# =========================================================
-# LOGIKA DESTINASI: DATA & KATEGORI
-# =========================================================
-
-def get_destination_name(row):
-    return get_value(row, ["title", "nama", "nama_destinasi", "name"])
-
-
-def get_destination_address(row):
-    return get_value(row, ["address", "alamat", "lokasi"])
-
-
-def get_destination_description(row):
-    return get_value(row, ["description", "deskripsi", "ringkasan", "summary", "about"])
-
-
-CATEGORY_RULES = [
-    ("🏖️ Pantai", ["pantai", "beach", "pesisir", "laguna", "muara"]),
-    ("🏡 Desa Wisata", ["desa wisata", "kampung wisata", "kampung", "desa"]),
-    ("💦 Wisata Air", [
-        "curug", "air terjun", "waterfall", "waduk", "reservoir",
-        "bendungan", "telaga", "danau", "lake", "embung", "sungai",
-        "river", "kolam", "tubing", "rafting", "arung jeram",
-        "water", "tirta", "sendang", "banyu", "mata air",
-    ]),
-    ("⛰️ Panorama", [
-        "puncak", "view", "bukit", "panorama", "menoreh", "sunset",
-        "sunrise", "pandang", "kaki langit", "negeri di atas awan",
-    ]),
-    ("🌿 Wisata Alam", [
-        "hutan", "kebun", "goa", "gua", "alam", "taman", "cagar",
-    ]),
-]
-DEFAULT_CATEGORY = "🌿 Wisata Alam"
-
-
-def _match_category(text):
-    text = normalize_text(text)
-    for category, words in CATEGORY_RULES:
-        for word in words:
-            # kata kunci harus berada di awal kata ("view" bukan "review")
-            if re.search(rf"(?<![a-z0-9]){re.escape(normalize_text(word))}", text):
-                return category
-    return None
-
-
-def classify_destination(row):
-    """
-    Kategori dari kolom kategori dataset (categoryName) lebih dulu, lalu
-    dari nama destinasi. Alamat sengaja tidak dipakai karena sering memuat
-    kata seperti "Jl. Pantai ..." yang menyesatkan.
-    """
-
-    return (
-        _match_category(get_value(row, ["categoryname", "kategori", "category"]))
-        or _match_category(get_destination_name(row))
-        or DEFAULT_CATEGORY
+    # Event hari ini
+    today_events.sort(
+        key=lambda row: get_event_range(row)[0] or date.max
     )
 
-
-def get_category_destinations(destinations, category):
-    return [row for row in destinations if classify_destination(row) == category]
-
-
-# =========================================================
-# LOGIKA DESTINASI: PENCARIAN
-# =========================================================
-
-# Kata umum tidak boleh menjadi dasar kemiripan (typo); kalau tidak,
-# "pantai glagah" akan dianggap mirip "Pantai Mlarangan Asri".
-GENERIC_WORDS = {
-    "pantai", "wisata", "desa", "kampung", "waduk", "curug", "bukit",
-    "puncak", "taman", "kebun", "goa", "gua", "kafe", "cafe", "warung",
-    "kopi", "resto", "rumah", "makan", "kedai", "the", "di", "dan",
-    "kulon", "progo", "kulonprogo", "obyek", "objek",
-}
-STRONG_SCORE = 0.85
-
-
-def _fuzzy_score(keyword, title):
-    """Toleransi typo per kata khas (bukan kata umum)."""
-
-    key_words = [w for w in keyword.split() if w not in GENERIC_WORDS]
-    title_words = title.split()
-    if not key_words or not title_words:
-        return 0.0
-
-    scores = []
-    for word in key_words:
-        if len(word) < 4:
-            return 0.0
-        best = max(SequenceMatcher(None, word, t).ratio() for t in title_words)
-        if best < 0.8:
-            return 0.0
-        scores.append(best)
-
-    return min(sum(scores) / len(scores), 0.84)  # selalu di bawah STRONG_SCORE
-
-
-def score_destination(keyword, title):
-    """Skor kecocokan 0..1 antara kata kunci dan judul destinasi."""
-
-    if not keyword or not title:
-        return 0.0
-
-    key_compact = keyword.replace(" ", "")
-    title_compact = title.replace(" ", "")
-    key_words = keyword.split()
-
-    if keyword == title or key_compact == title_compact:
-        return 1.0
-    if title.startswith(keyword):
-        return 0.95
-    if re.search(rf"(?<![a-z0-9]){re.escape(keyword)}(?![a-z0-9])", title):
-        return 0.9
-    if all(word in title.split() for word in key_words):
-        return 0.88
-    if len(key_compact) >= 4 and key_compact in title_compact:
-        return 0.86
-    if len(key_compact) >= 4 and all(word in title for word in key_words):
-        return 0.8
-    return _fuzzy_score(keyword, title)
-
-
-def find_destinations(keyword, destinations, category=None):
-    """
-    Mencari di SELURUH destinasi. Kategori hanya memberi sedikit prioritas
-    dan tidak pernah menyaring. Hasil: [(skor, row)] dari yang terbaik.
-    """
-
-    keyword = normalize_text(keyword)
-    results = []
-
-    for row in destinations:
-        title = normalize_text(get_destination_name(row))
-        score = score_destination(keyword, title)
-        if score <= 0:
-            continue
-        if category and classify_destination(row) == category:
-            score += 0.02
-        results.append((score - len(title) * 1e-5, row))
-
-    return sorted(results, key=lambda item: item[0], reverse=True)
-
-
-def is_ambiguous(results):
-    """True bila beberapa destinasi sama-sama cocok dan tidak ada yang jelas."""
-
-    if len(results) < 2:
-        return False
-    top, second = results[0][0], results[1][0]
-    return top < 0.99 and second >= STRONG_SCORE and top - second < 0.04
-
-
-# =========================================================
-# LOGIKA DESTINASI: DETAIL
-# =========================================================
-
-# (emoji judul, emoji deskripsi, emoji event)
-THEMES = {
-    "🏖️ Pantai": ("🏖️", "🌴", "🎉"),
-    "🌿 Wisata Alam": ("🌿", "🍃", "🎉"),
-    "🏡 Desa Wisata": ("🏡", "🌾", "🎊"),
-    "💦 Wisata Air": ("💦", "🌊", "🎉"),
-    "⛰️ Panorama": ("⛰️", "🌄", "🎉"),
-}
-
-
-def get_maps_url(row):
-    """
-    Urutan: tautan Google Maps dari dataset, koordinat dataset, lalu
-    pencarian dari nama + alamat (hanya bila keduanya tersedia).
-    """
-
-    for column in ("google_maps_url", "maps_url", "link_maps", "url", "placeurl", "place_url"):
-        value = row.get(column, "").lower()
-        if value.startswith("http") and any(
-            marker in value for marker in
-            ("google.com/maps", "maps.google", "maps.app.goo.gl", "goo.gl/maps", "g.page")
-        ):
-            return row[column]
-
-    lat = get_value(row, ["latitude", "lat"])
-    lng = get_value(row, ["longitude", "lng", "lon", "long"])
-
-    if "-" in (lat, lng):
-        match = re.search(
-            r"lat\D{0,6}(-?\d+\.\d+).*?(?:lng|lon)\D{0,6}(-?\d+\.\d+)",
-            row.get("location", ""), re.IGNORECASE | re.DOTALL,
-        )
-        if match:
-            lat, lng = match.groups()
-
-    try:
-        float(lat), float(lng)
-        return f"https://www.google.com/maps/search/?api=1&query={lat},{lng}"
-    except ValueError:
-        pass
-
-    name, address = get_destination_name(row), get_destination_address(row)
-    if "-" not in (name, address):
-        return "https://www.google.com/maps/search/?api=1&query=" + quote(f"{name}, {address}")
-    return None
-
-
-def get_related_events(destination, events, now):
-    """
-    Event hari ini/mendatang yang menyebut nama destinasi pada lokasi atau
-    judul (pencocokan kata utuh), agar event tidak asal dikaitkan.
-    """
-
-    name = normalize_text(get_destination_name(destination))
-    if not name:
-        return []
-
-    pattern = re.compile(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])")
-    related = []
-
-    for row in dedupe_events(events):
-        status, start, _ = get_event_status(row, now)
-        if status not in (TODAY, UPCOMING):
-            continue
-        if pattern.search(normalize_text(get_event_location(row))) or \
-                pattern.search(normalize_text(get_display_title(row))):
-            related.append((start, row))
-
-    return [row for _, row in sorted(related, key=lambda item: item[0])]
-
-
-def format_destination_detail(destination, events, now):
-    """Detail destinasi; semua informasi berasal dari dataset."""
-
-    name = get_destination_name(destination)
-    address = get_destination_address(destination)
-    category = classify_destination(destination)
-    title_emoji, description_emoji, event_emoji = THEMES.get(category, THEMES[DEFAULT_CATEGORY])
-
-    message = f"<b>{title_emoji} {escape(name)}</b>\n\n"
-    message += f"📍 {escape(address) if address != '-' else 'Alamat belum tersedia'}\n"
-
-    maps_url = get_maps_url(destination)
-    if maps_url:
-        message += f"<a href=\"{escape(maps_url, quote=True)}\">🗺️ Lihat Google Maps</a>\n"
-
-    description = clean_description(get_destination_description(destination))
-    if description:
-        short = shorten(first_sentences(description, 220, enough=110), 220)
-        message += f"\n{description_emoji} {escape(short)}\n"
-
-    related = get_related_events(destination, events, now) if events else []
-    if related:
-        cards = [format_event_card(row, now) for row in related[:MAX_RELATED_EVENTS]]
-        message += f"\n<b>{event_emoji} Event di Destinasi</b>\n\n" + SEPARATOR.join(cards)
-
-    return message.rstrip()
-
-
-# =========================================================
-# PENGINGAT EVENT H-1 & SCHEDULER
-# (scheduler.py yang menjadwalkan dan mengirim; bot.py yang
-# menyediakan isi pesannya agar tampilannya sama dengan menu)
-# =========================================================
-
-SCHEDULER = None  # modul scheduler.py, diisi oleh main()
-
-
-def load_scheduler():
-    """Memuat scheduler.py; bot tetap jalan bila file tidak ditemukan."""
-
-    for root in (BASE_DIR, BASE_DIR.parent):
-        if str(root) not in sys.path:
-            sys.path.append(str(root))
-
-    errors = []
-    for name in ("scraping.scheduler", "scheduler"):
-        try:
-            return importlib.import_module(name)
-        except Exception as error:  # noqa: BLE001
-            errors.append(f"{name}: {error}")
-
-    log.warning("scheduler.py tidak dapat dimuat, notifikasi nonaktif. %s", " | ".join(errors))
-    return None
-
-
-def format_reminder(row, start, end):
-    """Pesan pengingat H-1."""
-
-    message = (
-        "🔔 <b>PENGINGAT EVENT H-1</b>\n\n"
-        "Halo, Sobat WisataKP! 👋\n\n"
-        "Jangan sampai ketinggalan event seru besok!\n\n"
-        f"📌 <b>Nama Event:</b> {escape(get_display_title(row))}\n"
-        f"📅 <b>Tanggal:</b> {escape(format_date_indonesia(start, end))}\n"
-        f"📍 <b>Lokasi:</b> {escape(get_display_location(row))}\n\n"
-        "ℹ️ <b>Tentang Event:</b>\n"
-        f"{escape(shorten_description(get_event_description(row)))}\n\n"
+    # Event lampau: urut dari yang terbaru
+    past.sort(
+        key=lambda row: get_event_range(row)[1] or date.min,
+        reverse=True,
     )
 
-    url = get_event_url(row)
-    if url != "-":
-        message += (
-            "🔗 <b>Informasi selengkapnya:</b> "
-            f"<a href=\"{escape(url, quote=True)}\">Baca di sini</a>\n\n"
-        )
-
-    return message + "Yuk, catat tanggalnya dan nikmati keseruannya! ✨"
+    return upcoming, today_events, past
 
 
-def get_h1_reminders():
-    """
-    Event yang dimulai besok, sebagai [(id_event, pesan_html)].
-    Dipanggil scheduler; id_event dipakai agar satu event hanya diingatkan sekali.
-    """
-
-    events = load_events()
-    if not events:
-        return []
-
-    tomorrow = today() + timedelta(days=1)
-    reminders = []
-
-    for row in dedupe_events(events):
-        start, end = parse_date_range(get_event_date(row))
-        if start != tomorrow:
-            continue
-
-        url = get_event_url(row)
-        event_id = (
-            url.lower().rstrip("/") if url != "-"
-            else f"{normalize_text(get_display_title(row))}|{start.isoformat()}"
-        )
-        reminders.append((event_id, format_reminder(row, start, end)))
-
-    return reminders
-
-
-def set_subscription(update, active):
-    """Daftarkan / hapus chat dari penerima pengingat."""
-
-    if SCHEDULER is None or update.effective_chat is None:
-        return
-    chat_id = update.effective_chat.id
-    if active:
-        SCHEDULER.add_subscriber(chat_id)
-    else:
-        SCHEDULER.remove_subscriber(chat_id)
-
-
-async def post_init(application):
-    if SCHEDULER is None or os.getenv("DISABLE_SCHEDULER") == "1":
-        log.info("Scheduler tidak dijalankan.")
-        return
-    await SCHEDULER.start_scheduler(application, reminder_callback=get_h1_reminders)
-
-
-async def post_shutdown(application):
-    if SCHEDULER is not None:
-        await SCHEDULER.stop_scheduler(application)
-
-
-# =========================================================
-# PENGIRIMAN PESAN TELEGRAM
-# =========================================================
-
-async def reply(update, text, markup=MENU):
-    """Kirim pesan HTML; coba ulang sekali saat timeout."""
-
-    for attempt in (1, 2):
-        try:
-            return await update.effective_message.reply_text(
-                text, parse_mode=ParseMode.HTML, reply_markup=markup, **NO_PREVIEW
-            )
-        except BadRequest as error:
-            if "parse entities" not in str(error).lower():
-                raise
-            log.warning("Gagal parse HTML, dikirim sebagai teks biasa.")
-            return await update.effective_message.reply_text(
-                re.sub(r"<[^>]+>", "", text), reply_markup=markup
-            )
-        except (TimedOut, NetworkError):
-            if attempt == 2:
-                raise
-            log.warning("Timeout saat mengirim pesan, mencoba ulang...")
-
-
-async def safe_edit(query, text, markup=None):
-    """Edit pesan; 'Message is not modified' diabaikan."""
-
-    try:
-        await query.edit_message_text(
-            text, parse_mode=ParseMode.HTML, reply_markup=markup, **NO_PREVIEW
-        )
-    except BadRequest as error:
-        if "message is not modified" not in str(error).lower():
-            raise
-        log.info("Pesan tidak berubah, edit dilewati.")
-
-
-# =========================================================
-# HANDLER: START & MENU UTAMA
-# =========================================================
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["mode"] = None
-    set_subscription(update, True)
-
-    await reply(
-        update,
-        "👋 <b>Selamat datang di WisataKP!</b>\n\n"
-        "Temukan informasi event dan destinasi wisata "
-        "di Kulon Progo.\n\n"
-        "🌊 Jelajahi pantai\n"
-        "🌿 Temukan wisata alam\n"
-        "🏡 Kunjungi desa wisata\n"
-        "🎉 Cari event menarik\n\n"
-        "🔔 Kamu akan mendapat pengingat sehari sebelum event berlangsung. "
-        "Ketik /berhenti untuk menghentikannya.\n\n"
-        "Silakan pilih menu berikut:",
-    )
-
-
-async def berhenti(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    set_subscription(update, False)
-    await reply(
-        update,
-        "🔕 Pengingat event dihentikan.\n"
-        "Ketik /start jika ingin mengaktifkannya lagi.",
-    )
-
-
-async def main_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["mode"] = None
-
-    await reply(
-        update,
-        "🌿 <b>MENU UTAMA WISATAKP</b>\n\n"
-        "Silakan pilih fitur yang ingin digunakan.",
-    )
-
-
-# =========================================================
-# HANDLER: DAFTAR EVENT
-# =========================================================
-
-async def daftar_event(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["mode"] = None
-
-    events = load_events()
-    if events is None:
-        await reply(update, MSG_EVENT_ERROR)
-        return
-
-    now = today()
-    selected = build_event_list(events, now)
-
-    if not selected:
-        await reply(update, "📅 Belum ada event yang dapat ditampilkan.")
-        return
-
-    cards = [format_event_card(row, now) for row in selected]
-    for message in build_messages("📅 <b>EVENT KULON PROGO</b>\n\n", cards):
-        await reply(update, message)
-
-
-# =========================================================
-# HANDLER: CARI EVENT
-# =========================================================
-
-async def cari_event(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["mode"] = MODE_SEARCH
-
-    await reply(
-        update,
-        "🔍 <b>Cari Event</b>\n\n"
-        "Ketik nama event, lokasi, kategori, "
-        "atau kata kunci yang ingin kamu cari.\n\n"
-        "Contoh: festival, pantai, seni, olahraga.\n\n"
-        "Kamu bisa mencari berkali-kali. "
-        "Ketik <b>menu</b> untuk kembali.",
-    )
-
-
-async def proses_pencarian(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    # Mode tetap MODE_SEARCH agar pengguna bisa langsung mencari lagi.
-    keyword = update.message.text.strip()
-
-    events = load_events()
-    if events is None:
-        await reply(update, MSG_EVENT_ERROR)
-        return
-
-    now = today()
-    hasil = search_events(events, keyword, now)
-
-    if not hasil:
-        await reply(
-            update,
-            "🔎 <b>HASIL PENCARIAN</b>\n\n"
-            f"Kata kunci: <b>{escape(keyword)}</b>\n\n"
-            "Event tidak ditemukan.\n"
-            "Coba kata kunci lain.",
-        )
-        return
-
-    header = (
-        "🔎 <b>HASIL PENCARIAN</b>\n"
-        f"Kata kunci: <b>{escape(keyword)}</b>\n"
-        f"Ditemukan {len(hasil)} event\n\n\n"
-    )
-
-    footer = ""
-    if len(hasil) > MAX_SEARCH_RESULTS:
-        footer = (
-            f"\n\n<i>Menampilkan {MAX_SEARCH_RESULTS} dari {len(hasil)} hasil. "
-            "Gunakan kata kunci yang lebih spesifik.</i>"
-        )
-    footer += "\n\n<i>Ketik kata kunci lain untuk mencari lagi.</i>"
-
-    cards = [format_event_card(row, now) for row in hasil[:MAX_SEARCH_RESULTS]]
-    for message in build_messages(header, cards, footer):
-        await reply(update, message)
-
-
-# =========================================================
-# HANDLER: WISATA
-# =========================================================
-
-def category_keyboard(selected=None):
+def event_menu_keyboard():
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(
-            f"✅ {category}" if category == selected else category,
-            callback_data=f"wiscategory_{index}",
-        )]
-        for index, category in enumerate(KATEGORI_WISATA)
+        [
+            InlineKeyboardButton(
+                "🔜 Event Akan Datang",
+                callback_data="upcoming"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "✨ Event Hari Ini",
+                callback_data="today"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "📜 Event Lampau",
+                callback_data="past"
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                "🔎 Cari Event",
+                callback_data="search_event"
+            )
+        ],
     ])
 
 
-async def menu_wisata(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["mode"] = MODE_WISATA_MENU
-    context.user_data["wisata_category"] = None
-
-    await reply(
-        update,
-        "🏞️ <b>JELAJAH WISATA KULON PROGO</b>\n\n"
-        "Pilih kategori wisata yang ingin kamu jelajahi.",
-        markup=category_keyboard(),
-    )
-
-
-async def wisata_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Tombol kategori: pengguna memilih kategori, lalu mengetik nama wisata."""
-
-    query = update.callback_query
-    await query.answer()
-
-    try:
-        category = KATEGORI_WISATA[int(query.data.split("_")[-1])]
-    except (ValueError, IndexError):
-        return
-
-    context.user_data["wisata_category"] = category
-    context.user_data["mode"] = MODE_WISATA
-
-    destinations = load_destinations()
-    if destinations is None:
-        await safe_edit(query, MSG_DESTINASI_ERROR, category_keyboard(category))
-        return
-
-    in_category = get_category_destinations(destinations, category)
-    examples = [get_destination_name(row) for row in in_category[:5]]
-
-    examples_text = ""
-    if examples:
-        examples_text = (
-            f"\n\nContoh destinasi ({len(in_category)} tersedia):\n"
-            + "\n".join(f"• {escape(name)}" for name in examples)
-        )
-
-    await safe_edit(
-        query,
-        f"<b>{escape(category)}</b>\n\n"
-        "Silakan ketik nama destinasi wisata yang ingin kamu cari."
-        f"{examples_text}\n\n"
-        "Ketik <b>kategori</b> untuk memilih kategori lain "
-        "atau <b>menu</b> untuk kembali ke menu utama.",
-        category_keyboard(category),
-    )
+def navigation_keyboard():
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "📅 Event",
+                callback_data="events"
+            ),
+            InlineKeyboardButton(
+                "🏞️ Wisata",
+                callback_data="tourism"
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "🔎 Cari",
+                callback_data="search_event"
+            ),
+            InlineKeyboardButton(
+                "🔔 Notifikasi",
+                callback_data="notifications"
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "ℹ️ Bantuan",
+                callback_data="help"
+            ),
+        ],
+    ])
 
 
-async def proses_pencarian_destinasi(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    keyword = update.message.text.strip()
-    category = context.user_data.get("wisata_category")
+async def show_event_category(query, category):
+    events = load_events()
 
-    destinations = load_destinations()
-    if destinations is None:
-        # Dataset gagal dimuat: bukan "destinasi tidak ditemukan".
-        await reply(update, MSG_DESTINASI_ERROR)
-        return
+    # --------------------------------------------------------
+    # 1. CEK DATA EVENT
+    # --------------------------------------------------------
 
-    matches = find_destinations(keyword, destinations, category)
-
-    if not matches:
-        await reply(
-            update,
-            "🔎 <b>Destinasi belum ditemukan 🥹</b>\n\n"
-            "Coba periksa kembali nama destinasi "
-            "atau gunakan nama yang lebih singkat.",
+    if events is None:
+        await query.message.reply_text(
+            MSG_EVENT_ERROR,
+            reply_markup=event_menu_keyboard(),
         )
         return
 
-    if is_ambiguous(matches):
-        names = [get_destination_name(row) for _, row in matches[:8]]
-        text = (
-            f"🔎 Ada beberapa destinasi yang cocok dengan <b>{escape(keyword)}</b>:\n\n"
-            + "\n".join(f"• {escape(name)}" for name in names)
+    # --------------------------------------------------------
+    # 2. KELOMPOKKAN EVENT
+    # --------------------------------------------------------
+
+    upcoming, today_events, past = categorize_events(events)
+
+    if category == "upcoming":
+        rows = upcoming
+        heading = "🔜 <b>Event Akan Datang</b>"
+
+    elif category == "today":
+        rows = today_events
+        heading = "✨ <b>Event Hari Ini</b>"
+
+    elif category == "past":
+        rows = past
+        heading = "📜 <b>Event Lampau</b>"
+
+    else:
+        rows = []
+        heading = "📅 <b>Daftar Event</b>"
+
+    # --------------------------------------------------------
+    # 3. CEK EVENT KOSONG
+    # --------------------------------------------------------
+
+    if not rows:
+        await query.message.reply_text(
+            heading
+            + "\n\nBelum ada event yang tersedia "
+            "pada kategori ini.",
+            reply_markup=event_menu_keyboard(),
+            parse_mode="HTML",
         )
-        if len(matches) > len(names):
-            text += f"\n• ...dan {len(matches) - len(names)} lainnya"
-        await reply(update, text + "\n\nKetik nama lengkap salah satunya untuk melihat detailnya.")
         return
 
-    detail = format_destination_detail(matches[0][1], load_events(), today())
+    # --------------------------------------------------------
+    # 4. BATASI JUMLAH EVENT
+    # --------------------------------------------------------
 
-    similar = [
-        get_destination_name(row)
-        for score, row in matches[1:4] if score >= STRONG_SCORE
+    rows = rows[:MAX_EVENT]
+
+    # --------------------------------------------------------
+    # 5. FORMAT DAFTAR EVENT
+    # --------------------------------------------------------
+
+    event_separator = "\n\n━━━━━━━━━━━━━━━━━━\n\n"
+
+    event_blocks = [
+        format_event(row)
+        for row in rows
     ]
-    if similar:
-        detail += f"\n\n<i>Mungkin juga maksudmu: {escape(', '.join(similar))}</i>"
 
-    await reply(update, detail)
+    # --------------------------------------------------------
+    # 6. BUAT PESAN BERDASARKAN BATAS TELEGRAM
+    # --------------------------------------------------------
 
+    max_message_length = 3800
 
-# =========================================================
-# HANDLER: BANTUAN
-# =========================================================
+    messages = []
+    current_message = heading + "\n\n"
 
-async def bantuan(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data["mode"] = None
+    for event_text in event_blocks:
 
-    await reply(
-        update,
-        "❓ <b>BANTUAN WISATAKP</b>\n\n"
-        "📅 <b>Daftar Event</b>\n"
-        "Menampilkan hingga 5 event: 3 yang akan datang "
-        "dan 2 yang berlangsung hari ini.\n\n"
-        "🔍 <b>Cari Event</b>\n"
-        "Mencari event berdasarkan nama, lokasi, "
-        "kategori, atau kata kunci. Kamu bisa mencari "
-        "berkali-kali tanpa memilih menu lagi.\n\n"
-        "🏞️ <b>Wisata</b>\n"
-        "Pilih kategori wisata lalu ketik nama "
-        "destinasi (boleh sebagian saja) untuk melihat informasi wisata, "
-        "lokasi, Google Maps, dan event terkait. "
-        "Ketik <b>kategori</b> untuk memilih kategori lain.\n\n"
-        "🔔 <b>Pengingat</b>\n"
-        "Bot mengirim pengingat sehari sebelum event berlangsung. "
-        "Ketik /berhenti untuk menghentikan, /start untuk mengaktifkan lagi.\n\n"
-        "🔁 <b>Berpindah menu</b>\n"
-        "Tekan tombol menu kapan saja, atau ketik <b>menu</b>. "
-        "Perintah /start mengulang dari awal.\n\n"
-        "Pilih menu di bawah untuk mulai menggunakan bot.",
+        # Jika pesan terlalu panjang, kirim sebagai pesan terpisah
+        if (
+            len(current_message) + len(event_text)
+            > max_message_length
+            and current_message.strip()
+        ):
+            messages.append(current_message)
+            current_message = ""
+
+        # Tambahkan pemisah antar event
+        if current_message:
+            current_message += event_separator
+
+        current_message += event_text
+
+    if current_message.strip():
+        messages.append(current_message)
+
+    # --------------------------------------------------------
+    # 7. KIRIM PESAN BARU
+    #    Tidak mengedit / menghapus pesan sebelumnya
+    # --------------------------------------------------------
+
+    for index, message in enumerate(messages):
+
+        is_last_message = index == len(messages) - 1
+
+        await query.message.reply_text(
+            text=message,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+            reply_markup=(
+                event_menu_keyboard()
+                if is_last_message
+                else None
+            ),
+        )
+
+# ============================================================
+# PENCARIAN EVENT
+# ============================================================
+
+def search_events(events, keyword):
+    keyword_norm = normalize(keyword)
+
+    if not keyword_norm:
+        return []
+
+    results = []
+
+    keyword_words = set(keyword_norm.split())
+
+    # Kata yang dipakai untuk pencarian gabungan (kata umum diabaikan)
+    ignored_words = {"yang", "dan", "di", "ke", "dari", "event", "acara", "untuk"}
+
+    search_words = [
+        word for word in keyword_norm.split()
+        if word not in ignored_words
+    ]
+
+    for row in events:
+        title = normalize(event_name(row))
+        location = normalize(event_location(row))
+        category = normalize(event_category(row))
+        description = normalize(event_description(row))
+        event_date = normalize(event_date_text(row))
+
+        score = 0
+
+        # --------------------------------------------
+        # 1. JUDUL EVENT (prioritas tertinggi)
+        # --------------------------------------------
+        if keyword_norm == title:
+            score += 100
+
+        elif keyword_norm in title:
+            score += 80
+
+        # --------------------------------------------
+        # 2. KATEGORI EVENT
+        # --------------------------------------------
+        if keyword_norm == category:
+            score += 70
+
+        elif keyword_norm in category:
+            score += 60
+
+        # --------------------------------------------
+        # 3. LOKASI
+        # --------------------------------------------
+        if keyword_norm == location:
+            score += 70
+
+        elif keyword_norm in location:
+            score += 60
+
+        # --------------------------------------------
+        # 4. DESKRIPSI
+        # --------------------------------------------
+        if keyword_norm in description:
+            score += 30
+
+        # Pencarian multi-kata
+        elif len(keyword_words) > 1:
+            description_words = set(description.split())
+
+            matched_words = keyword_words & description_words
+
+            if len(matched_words) == len(keyword_words):
+                score += 20
+
+        # --------------------------------------------
+        # 5. TANGGAL / TAHUN
+        # --------------------------------------------
+        if keyword_norm in event_date:
+            score += 50
+
+        # --------------------------------------------
+        # 6. KATA KUNCI GABUNGAN
+        #    Contoh: "festival pantai glagah"
+        #    Dipakai hanya jika pencocokan di atas belum ada hasil
+        # --------------------------------------------
+        if score == 0 and search_words and len(keyword_words) > 1:
+            haystack = (
+                f"{title} {location} {category} "
+                f"{description} {event_date}"
+            )
+
+            if all(word in haystack for word in search_words):
+                score += 40
+
+        # --------------------------------------------
+        # SIMPAN EVENT YANG RELEVAN
+        # --------------------------------------------
+        if score > 0:
+            results.append((score, row))
+
+    # --------------------------------------------
+    # URUTKAN BERDASARKAN RELEVANSI
+    # --------------------------------------------
+    results.sort(
+        key=lambda item: item[0],
+        reverse=True,
     )
 
+    return [
+        row
+        for score, row in results[:MAX_EVENT]
+    ]
+# ============================================================
+# DESTINASI WISATA
+# ============================================================
 
-# =========================================================
-# HANDLER: ROUTER PESAN TEKS
-# =========================================================
-
-MENU_ACTIONS = {
-    MENU_DAFTAR: daftar_event,
-    MENU_CARI: cari_event,
-    MENU_WISATA: menu_wisata,
-    MENU_BANTUAN: bantuan,
+CATEGORY_KEYWORDS = {
+    "pantai": ["pantai", "beach"],
+    "desa wisata": ["desa wisata", "kampung wisata"],
+    "wisata air": [
+        "waterpark", "kolam", "pemandian", "waduk",
+        "sungai", "taman air",
+    ],
+    "panorama": [
+        "panorama", "pemandangan", "view", "sunset",
+        "sunrise", "spot foto",
+    ],
+    "wisata alam": [
+        "hutan", "bukit", "gunung", "air terjun",
+        "goa", "alam", "puncak",
+    ],
 }
 
 
-async def handle_menu(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    1. Tombol menu selalu berlaku dan berpindah mode.
-    2. Selain itu, teks diproses sesuai mode yang sedang aktif.
-    """
+def classify_destination(row):
+    name = normalize(destination_name(row))
+    category = normalize(destination_category(row))
+    description = normalize(destination_description(row))
 
+    text = f"{name} {category} {description}"
+
+    # Kategori spesifik diprioritaskan.
+    if any(k in text for k in CATEGORY_KEYWORDS["pantai"]):
+        return "pantai"
+
+    if any(k in text for k in CATEGORY_KEYWORDS["desa wisata"]):
+        return "desa wisata"
+
+    if any(k in text for k in CATEGORY_KEYWORDS["wisata air"]):
+        return "wisata air"
+
+    if any(k in text for k in CATEGORY_KEYWORDS["panorama"]):
+        return "panorama"
+
+    if any(k in text for k in CATEGORY_KEYWORDS["wisata alam"]):
+        return "wisata alam"
+
+    return "lainnya"
+
+
+def category_key(category):
+    n = normalize(category)
+
+    if "pantai" in n:
+        return "pantai"
+
+    if "desa" in n:
+        return "desa wisata"
+
+    if "air" in n:
+        return "wisata air"
+
+    if "panorama" in n:
+        return "panorama"
+
+    return "wisata alam"
+
+
+def get_destinations_by_category(destinations, category):
+    key = category_key(category)
+
+    return [
+        row for row in destinations
+        if classify_destination(row) == key
+    ]
+
+
+def search_destinations(keyword, destinations, category=None):
+    results = []
+
+    for row in destinations:
+        name = normalize(destination_name(row))
+
+        if category and classify_destination(row) != category:
+            continue
+
+        q = normalize(keyword)
+
+        if not q or not name:
+            continue
+
+        if q == name:
+            score = 1.0
+
+        elif q in name or name in q:
+            score = 0.95
+
+        else:
+            score = SequenceMatcher(None, q, name).ratio()
+
+        if score >= 0.68:
+            results.append((score, row))
+
+    results.sort(key=lambda item: item[0], reverse=True)
+
+    return [row for _, row in results[:MAX_DESTINATION]]
+
+
+# ============================================================
+# EVENT TERKAIT DESTINASI
+# ============================================================
+
+def related_events(destination, events):
+    destination_name_norm = normalize(destination_name(destination))
+
+    if not destination_name_norm:
+        return []
+
+    matches = []
+
+    for row in events:
+        title = normalize(event_name(row))
+        location = normalize(event_location(row))
+
+        # Pencocokan nama destinasi pada judul atau lokasi event
+        if (
+            destination_name_norm in title
+            or destination_name_norm in location
+        ):
+            matches.append(row)
+
+    # Urutkan berdasarkan tanggal event (tanggal kosong paling akhir)
+    matches.sort(
+        key=lambda row: get_event_range(row)[0] or date.max
+    )
+
+    # Batas jumlah event ditentukan di format_destination
+    return matches
+
+
+# ============================================================
+# LINK GOOGLE MAPS
+# ============================================================
+
+def google_maps_link(destination):
+    # Pakai link dari dataset jika tersedia
+    link = get_value(destination, [
+        "google_maps",
+        "link_google_maps",
+        "maps_url",
+        "link_maps",
+        "gmaps",
+    ])
+
+    if link.startswith("http"):
+        return link
+
+    # Jika tidak ada, buat link pencarian Google Maps dari nama dan alamat
+    name = destination_name(destination)
+    location = destination_location(destination)
+
+    search_text = f"{name} {location}"
+
+    if "kulon progo" not in normalize(search_text):
+        search_text += " Kulon Progo"
+
+    return (
+        "https://www.google.com/maps/search/?api=1&query="
+        + quote(search_text)
+    )
+
+
+# ============================================================
+# DETAIL DESTINASI
+# ============================================================
+
+def format_destination(destination, events):
+    name = destination_name(destination)
+    location = destination_location(destination)
+    category = destination_category(destination)
+    description = destination_description(destination)
+    rating = destination_rating(destination)
+
+    if location == "-":
+        location = "Kulon Progo"
+
+    text = (
+        f"🏞️ <b>{escape_html(name)}</b>\n\n"
+        f"📍 {escape_html(location)}\n"
+        f"🏷️ {escape_html(category)}"
+    )
+
+    if rating != "-":
+        text += f"\n⭐ {escape_html(rating)}"
+
+    if description != "-":
+        text += f"\n\nℹ️ {escape_html(shorten(description, 350))}"
+
+    text += (
+        f"\n\n🗺️ <a href=\"{escape_html(google_maps_link(destination))}\">"
+        "Lihat lokasi di Google Maps</a>"
+    )
+
+    # Ambil event yang berkaitan dengan destinasi
+    related = related_events(destination, events)
+
+    upcoming_events = []
+    past_events = []
+
+    for row in related:
+        status = event_status(row)
+
+        if status in ("upcoming", "today"):
+            upcoming_events.append(row)
+
+        elif status == "past":
+            past_events.append(row)
+
+    # Event mendatang: tanggal terdekat lebih dulu, maksimal 3
+    upcoming_events = upcoming_events[:MAX_RELATED_EVENT]
+
+    # Event lampau: tanggal terbaru lebih dulu, maksimal 3
+    past_events = list(reversed(past_events))[:MAX_RELATED_EVENT]
+
+    # Batas aman panjang pesan Telegram
+    max_message_length = 3800
+
+    # EVENT MENDATANG
+    # Bagian ini hanya muncul jika destinasi punya event (lengkap dengan URL)
+    if upcoming_events:
+        text += "\n\n🔜 <b>Event Mendatang</b>"
+
+        for row in upcoming_events:
+            block = "\n\n" + format_event(row)
+
+            if len(text) + len(block) > max_message_length:
+                break
+
+            text += block
+
+    # EVENT LAMPAU
+    # Hanya sebagai referensi, tanpa URL, dan hanya muncul jika ada
+    if past_events:
+        text += "\n\n📜 <b>Event Lampau</b>"
+
+        for row in past_events:
+            block = "\n\n" + format_event(row, show_url=False)
+
+            if len(text) + len(block) > max_message_length:
+                break
+
+            text += block
+
+    return text
+
+
+# ============================================================
+# SUBSCRIBER NOTIFIKASI
+# ============================================================
+
+def read_subscribers():
+    try:
+        if not SUBSCRIBER_FILE.exists():
+            return set()
+
+        data = json.loads(
+            SUBSCRIBER_FILE.read_text(encoding="utf-8")
+        )
+
+        return set(str(user_id) for user_id in data)
+
+    except Exception as e:
+        log.warning("Subscriber tidak dapat dibaca: %s", e)
+        return set()
+
+
+def save_subscribers(subscribers):
+    SUBSCRIBER_FILE.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    SUBSCRIBER_FILE.write_text(
+        json.dumps(sorted(subscribers), indent=2),
+        encoding="utf-8",
+    )
+
+
+def subscribe(user_id):
+    subscribers = read_subscribers()
+    subscribers.add(str(user_id))
+    save_subscribers(subscribers)
+
+
+def unsubscribe(user_id):
+    subscribers = read_subscribers()
+    subscribers.discard(str(user_id))
+    save_subscribers(subscribers)
+
+
+# ============================================================
+# KIRIM PESAN
+# ============================================================
+
+async def send_message(
+    update,
+    text,
+    reply_markup=None,
+):
+    if update.message:
+        await update.message.reply_text(
+            text,
+            reply_markup=reply_markup,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+
+async def safe_edit(query, text, reply_markup=None):
+    # Edit pesan lama. Jika gagal, kirim sebagai pesan baru.
+    try:
+        await query.edit_message_text(
+            text,
+            reply_markup=reply_markup,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+    except BadRequest as e:
+        # Isi pesan sama persis: tidak perlu dikirim ulang
+        if "message is not modified" in str(e).lower():
+            return
+
+        log.warning("Gagal mengedit pesan, kirim pesan baru: %s", e)
+
+        await query.message.reply_text(
+            text,
+            reply_markup=reply_markup,
+            parse_mode="HTML",
+            disable_web_page_preview=True,
+        )
+
+
+# ============================================================
+# MENU EVENT
+# ============================================================
+
+async def show_events_menu(update, context):
+    context.user_data["mode"] = None
+
+    await send_message(
+        update,
+        "📅 <b>Daftar Event</b>\n\n"
+        "Pilih kategori event yang ingin kamu lihat.",
+        event_menu_keyboard(),
+    )
+
+
+# ============================================================
+# MENU PENCARIAN
+# ============================================================
+
+async def ask_event_search(update, context):
+    context.user_data["mode"] = MODE_SEARCH_EVENT
+
+    await update.message.reply_text(
+        SEARCH_TEXT,
+        parse_mode="HTML",
+    )
+
+
+async def handle_event_search(update, context, keyword):
+    events = load_events()
+
+    if events is None:
+        await send_message(
+            update,
+            MSG_EVENT_ERROR,
+            navigation_keyboard(),
+        )
+        return
+
+    keyword = clean_text(keyword)
+
+    if not keyword:
+        await update.message.reply_text(
+            "Kata kunci pencarian tidak boleh kosong.\n\n"
+            "Silakan ketik nama event, lokasi, "
+            "jenis kegiatan, atau kata kunci lainnya."
+        )
+        return
+
+    results = search_events(events, keyword)
+
+    if not results:
+        await send_message(
+            update,
+            "🔎 Event tidak ditemukan.\n\n"
+            "Coba gunakan kata kunci lain, seperti nama lokasi, "
+            "jenis kegiatan, atau tahun event.",
+            navigation_keyboard(),
+        )
+        return
+
+    # Batasi jumlah hasil pencarian
+    results = results[:MAX_EVENT]
+
+    # Format hasil mengikuti format Daftar Event
+    heading = (
+        f"🔎 <b>Hasil: {escape_html(keyword)}</b>\n\n"
+    )
+
+    separator = "\n\n━━━━━━━━━━━━━━━━━━\n\n"
+
+    event_texts = [
+        format_event(row)
+        for row in results
+    ]
+
+    # Pecah menjadi beberapa pesan jika melebihi batas Telegram
+    max_message_length = 3800
+
+    messages = []
+    blocks = []
+    length = len(heading)
+
+    for event_text in event_texts:
+        if blocks and length + len(event_text) > max_message_length:
+            messages.append(blocks)
+            blocks = []
+            length = 0
+
+        blocks.append(event_text)
+        length += len(event_text) + len(separator)
+
+    messages.append(blocks)
+
+    for index, blocks in enumerate(messages):
+        text = separator.join(blocks)
+
+        # Judul hasil hanya ada di pesan pertama
+        if index == 0:
+            text = heading + text
+
+        is_last_message = index == len(messages) - 1
+
+        await send_message(
+            update,
+            text,
+            navigation_keyboard() if is_last_message else None,
+        )
+
+# ============================================================
+# MENU WISATA
+# ============================================================
+
+def tourism_keyboard():
+    buttons = []
+
+    for i, category in enumerate(TOURISM_CATEGORIES):
+        buttons.append([
+            InlineKeyboardButton(
+                category,
+                callback_data=f"tourism_cat_{i}",
+            )
+        ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            "🏠 Menu Utama",
+            callback_data="home",
+        )
+    ])
+
+    return InlineKeyboardMarkup(buttons)
+
+
+async def show_tourism_menu(update, context):
+    context.user_data["mode"] = MODE_SELECT_CATEGORY
+    context.user_data["selected_category"] = None
+
+    await send_message(
+        update,
+        "🏞️ <b>Wisata Kulon Progo</b>\n\n"
+        "Pilih kategori wisata yang ingin kamu jelajahi.",
+        tourism_keyboard(),
+    )
+
+
+def destination_choice_keyboard(results):
+    # Tombol pilihan jika hasil pencarian destinasi lebih dari satu
+    buttons = []
+
+    for i, row in enumerate(results):
+        buttons.append([
+            InlineKeyboardButton(
+                destination_name(row),
+                callback_data=f"destination_select_{i}",
+            )
+        ])
+
+    buttons.append([
+        InlineKeyboardButton(
+            "🏠 Menu Utama",
+            callback_data="home",
+        )
+    ])
+
+    return InlineKeyboardMarkup(buttons)
+
+
+async def handle_destination_search(update, context, keyword):
+    destinations = load_destinations()
+
+    if destinations is None:
+        await send_message(
+            update,
+            MSG_DESTINATION_ERROR,
+            navigation_keyboard(),
+        )
+        return
+
+    keyword = clean_text(keyword)
+
+    if not keyword:
+        await send_message(
+            update,
+            "Nama destinasi tidak boleh kosong.\n\n"
+            "Silakan ketik nama destinasi yang ingin kamu cari.",
+        )
+        return
+
+    # Cari hanya pada kategori yang dipilih pengguna
+    category = context.user_data.get("selected_category")
+    category_filter = category_key(category) if category else None
+
+    results = search_destinations(
+        keyword,
+        destinations,
+        category_filter,
+    )
+
+    if not results:
+        await send_message(
+            update,
+            "🏞️ Destinasi tidak ditemukan.\n\n"
+            "Coba ketik nama destinasi lain, atau pilih kategori wisata lain.",
+            tourism_keyboard(),
+        )
+        return
+
+    # Jika hasil hanya satu atau namanya sama persis, langsung tampilkan detail
+    exact = normalize(destination_name(results[0])) == normalize(keyword)
+
+    if len(results) == 1 or exact:
+        events = load_events() or []
+
+        await send_message(
+            update,
+            format_destination(results[0], events),
+            navigation_keyboard(),
+        )
+        return
+
+    # Jika ada beberapa hasil, pengguna memilih salah satu
+    context.user_data["destination_results"] = results
+
+    await send_message(
+        update,
+        "🏞️ <b>Hasil Pencarian Destinasi</b>\n\n"
+        "Pilih destinasi yang kamu maksud.",
+        destination_choice_keyboard(results),
+    )
+
+
+async def show_tourism_category(query, context, category):
+    destinations = load_destinations()
+
+    if destinations is None:
+        try:
+            await query.message.delete()
+        except Exception as e:
+            log.warning("Gagal menghapus menu wisata: %s", e)
+
+        await query.message.reply_text(
+            MSG_DESTINATION_ERROR,
+            parse_mode="HTML",
+        )
+        return
+
+    results = get_destinations_by_category(
+        destinations,
+        category,
+    )
+
+    if not results:
+        try:
+            await query.message.delete()
+        except Exception as e:
+            log.warning("Gagal menghapus menu kategori: %s", e)
+
+        await query.message.reply_text(
+            f"🏞️ <b>{escape_html(category)}</b>\n\n"
+            "Belum ada destinasi yang tersedia pada kategori ini.\n\n"
+            "Silakan pilih kategori wisata lainnya melalui menu Wisata.",
+            parse_mode="HTML",
+        )
+        return
+
+    context.user_data["selected_category"] = category
+    context.user_data["mode"] = MODE_SEARCH_DESTINATION
+
+    # Hapus menu kategori setelah kategori dipilih
+    try:
+        await query.message.delete()
+    except Exception as e:
+        log.warning("Gagal menghapus menu kategori wisata: %s", e)
+
+    # Kirim prompt pencarian sebagai pesan baru
+    await query.message.reply_text(
+        f"🏞️ <b>{escape_html(category)}</b>\n\n"
+        "Destinasi apa yang ingin kamu cari?\n\n"
+        "Ketik nama destinasi yang ingin kamu lihat. "
+        "Bot akan mencari destinasi sesuai kategori yang kamu pilih.",
+        parse_mode="HTML",
+    )
+
+# ============================================================
+# MENU NOTIFIKASI
+# ============================================================
+
+async def show_notification_menu(update, context):
+    user_id = str(update.effective_user.id)
+    subscribers = read_subscribers()
+    active = user_id in subscribers
+
+    context.user_data["notification_active"] = active
+
+    if active:
+        status = "🟢 Status langganan: <b>Aktif</b>"
+
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔕 Nonaktifkan Notifikasi", callback_data="notif_off")],
+            [InlineKeyboardButton("🏠 Menu Utama", callback_data="home")],
+        ])
+
+    else:
+        status = "⚪ Status langganan: <b>Belum aktif</b>"
+
+        keyboard = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔔 Aktifkan Notifikasi", callback_data="notif_on")],
+            [InlineKeyboardButton("🏠 Menu Utama", callback_data="home")],
+        ])
+
+    text = (
+        "🔔 <b>Notifikasi WisataKP</b>\n\n"
+        "Jangan lewatkan event menarik di Kulon Progo!\n"
+        "Aktifkan notifikasi untuk mendapatkan pengingat otomatis "
+        "H-1 sebelum event dilaksanakan melalui Telegram.\n\n"
+        + status
+    )
+
+    await send_message(
+        update,
+        text,
+        keyboard,
+    )
+
+
+# ============================================================
+# CALLBACK BUTTON
+# ============================================================
+
+async def callback_router(update, context):
+    query = update.callback_query
+
+    await query.answer()
+
+    data = query.data
+
+    # MENU UTAMA
+    if data == "home":
+        context.user_data["mode"] = None
+
+        await safe_edit(
+            query,
+            WELCOME_TEXT,
+            navigation_keyboard(),
+        )
+        return
+
+    # EVENT
+    if data == "events":
+        await safe_edit(
+            query,
+            "📅 <b>Daftar Event</b>\n\n"
+            "Pilih kategori event yang ingin kamu lihat.",
+            event_menu_keyboard(),
+        )
+        return
+
+    if data == "upcoming":
+        await show_event_category(query, "upcoming")
+        return
+
+    if data == "today":
+        await show_event_category(query, "today")
+        return
+
+    if data == "past":
+        await show_event_category(query, "past")
+        return
+
+    if data == "search_event":
+        context.user_data["mode"] = MODE_SEARCH_EVENT
+
+        await safe_edit(
+            query,
+            SEARCH_TEXT,
+            navigation_keyboard(),
+        )
+        return
+
+    # WISATA
+    if data == "tourism":
+        context.user_data["mode"] = MODE_SELECT_CATEGORY
+
+        await safe_edit(
+            query,
+            "🏞️ <b>Wisata Kulon Progo</b>\n\n"
+            "Pilih kategori wisata yang ingin kamu jelajahi.",
+            tourism_keyboard(),
+        )
+        return
+
+    if data.startswith("tourism_cat_"):
+        try:
+            index = int(data.rsplit("_", 1)[1])
+            category = TOURISM_CATEGORIES[index]
+        except (ValueError, IndexError):
+            await query.answer(
+                "Kategori tidak ditemukan.",
+                show_alert=True,
+            )
+            return
+
+        await show_tourism_category(
+            query,
+            context,
+            category,
+        )
+        return
+
+    # DETAIL DESTINASI
+    if data.startswith("destination_select_"):
+        try:
+            index = int(data.rsplit("_", 1)[1])
+            destinations = context.user_data.get(
+                "destination_results", []
+            )
+            destination = destinations[index]
+        except (ValueError, IndexError):
+            await query.answer(
+                "Destinasi tidak ditemukan.",
+                show_alert=True,
+            )
+            return
+
+        events = load_events() or []
+
+        await safe_edit(
+            query,
+            format_destination(destination, events),
+            navigation_keyboard(),
+        )
+        return
+
+    # NOTIFIKASI
+    if data == "notifications":
+        user_id = str(query.from_user.id)
+        active = user_id in read_subscribers()
+
+        context.user_data["notification_active"] = active
+
+        if active:
+            text = (
+                "🔔 <b>Notifikasi WisataKP</b>\n\n"
+                "Status: 🟢 <b>Aktif</b>\n\n"
+                "Kamu akan menerima pengingat otomatis H-1 sebelum event dilaksanakan."
+            )
+
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔕 Nonaktifkan", callback_data="notif_off")],
+                [InlineKeyboardButton("🏠 Menu Utama", callback_data="home")],
+            ])
+
+        else:
+            text = (
+                "🔔 <b>Notifikasi WisataKP</b>\n\n"
+                "Jangan lewatkan event menarik di Kulon Progo!\n\n"
+                "Aktifkan notifikasi untuk menerima pengingat otomatis H-1 sebelum event dilaksanakan."
+            )
+
+            keyboard = InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔔 Aktifkan", callback_data="notif_on")],
+                [InlineKeyboardButton("🏠 Menu Utama", callback_data="home")],
+            ])
+
+        await safe_edit(query, text, keyboard)
+        return
+
+    if data == "notif_on":
+        user_id = query.from_user.id
+
+        subscribe(user_id)
+
+        context.user_data["notification_active"] = True
+
+        await safe_edit(
+            query,
+            "✅ <b>Notifikasi berhasil diaktifkan!</b>\n\n"
+            "Akun Telegram telah terdaftar sebagai subscriber WisataKP.\n"
+            "Pengingat event akan dikirim otomatis melalui Telegram "
+            "pada H-1 sebelum event dilaksanakan.",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔕 Nonaktifkan", callback_data="notif_off")],
+                [InlineKeyboardButton("🏠 Menu Utama", callback_data="home")],
+            ]),
+        )
+        return
+
+    if data == "notif_off":
+        user_id = query.from_user.id
+
+        unsubscribe(user_id)
+
+        context.user_data["notification_active"] = False
+
+        await safe_edit(
+            query,
+            "🔕 <b>Notifikasi berhasil dinonaktifkan.</b>\n\n"
+            "Akun Telegram sudah dihapus dari daftar subscriber.",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("🔔 Aktifkan", callback_data="notif_on")],
+                [InlineKeyboardButton("🏠 Menu Utama", callback_data="home")],
+            ]),
+        )
+        return
+
+    # BANTUAN
+    if data == "help":
+        await safe_edit(
+            query,
+            HELP_TEXT,
+            navigation_keyboard(),
+        )
+        return
+
+
+# ============================================================
+# TEXT ROUTER
+# ============================================================
+
+async def text_router(update, context):
     if not update.message or not update.message.text:
         return
 
     text = update.message.text.strip()
-    command = text.lower()
-
-    action = MENU_ACTIONS.get(text)
-    if action:
-        await action(update, context)
-        return
-
-    if command in BACK_WORDS:
-        await main_menu(update, context)
-        return
-
     mode = context.user_data.get("mode")
 
-    if mode == MODE_SEARCH:
-        await proses_pencarian(update, context)
+    # Menu daftar event
+    if text == MENU_EVENT:
+        context.user_data["mode"] = None
 
-    elif mode in (MODE_WISATA_MENU, MODE_WISATA):
-        if command == "kategori":
-            await menu_wisata(update, context)
-        else:
-            await proses_pencarian_destinasi(update, context)
+        await send_message(
+            update,
+            "📅 <b>Daftar Event</b>\n\n"
+            "Pilih kategori event yang ingin kamu lihat.",
+            event_menu_keyboard(),
+        )
+        return
 
-    else:
-        await reply(update, MSG_PILIH_MENU)
+    # Menu pencarian
+    if text == MENU_SEARCH:
+        context.user_data["mode"] = MODE_SEARCH_EVENT
+
+        await send_message(
+            update,
+            SEARCH_TEXT,
+            navigation_keyboard(),
+        )
+        return
+
+    # Menu wisata
+    if text == MENU_TOURISM:
+        context.user_data["mode"] = None
+
+        await show_tourism_menu(
+            update,
+            context,
+        )
+        return
+
+    # Menu notifikasi
+    if text == MENU_NOTIFICATION:
+        context.user_data["mode"] = None
+
+        await show_notification_menu(
+            update,
+            context,
+        )
+        return
+
+    # Menu bantuan
+    if text == MENU_HELP:
+        context.user_data["mode"] = None
+
+        await send_message(
+            update,
+            HELP_TEXT,
+            navigation_keyboard(),
+        )
+        return
+
+    # Command teks untuk kembali ke menu
+    if normalize(text) in {"menu", "menu utama", "kembali"}:
+        context.user_data["mode"] = None
+
+        await send_message(
+            update,
+            WELCOME_TEXT,
+            navigation_keyboard(),
+        )
+        return
+
+    # Pencarian event
+    if mode == MODE_SEARCH_EVENT:
+        await handle_event_search(
+            update,
+            context,
+            text,
+        )
+        return
+
+    # Pencarian destinasi
+    if mode == MODE_SEARCH_DESTINATION:
+        await handle_destination_search(
+            update,
+            context,
+            text,
+        )
+        return
+
+    # Belum memilih kategori
+    if mode == MODE_SELECT_CATEGORY:
+        await send_message(
+            update,
+            "Pilih kategori wisata terlebih dahulu melalui tombol yang tersedia.",
+            tourism_keyboard(),
+        )
+        return
+
+    # Pesan bebas di luar mode
+    await send_message(
+        update,
+        "Silakan pilih menu WisataKP yang tersedia di bawah.",
+        navigation_keyboard(),
+    )
 
 
-# =========================================================
-# PENANGANAN ERROR
-# =========================================================
+# ============================================================
+# COMMAND
+# ============================================================
 
-async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
+async def start(update, context):
+    context.user_data["mode"] = None
+
+    await update.message.reply_text(
+        WELCOME_TEXT,
+        reply_markup=MAIN_KEYBOARD,
+        parse_mode="HTML",
+    )
+
+
+async def menu_command(update, context):
+    context.user_data["mode"] = None
+
+    await update.message.reply_text(
+        WELCOME_TEXT,
+        reply_markup=MAIN_KEYBOARD,
+        parse_mode="HTML",
+    )
+
+
+async def stop_command(update, context):
+    unsubscribe(update.effective_user.id)
+
+    context.user_data["mode"] = None
+
+    await update.message.reply_text(
+        "🔕 Notifikasi berhasil dinonaktifkan.",
+        reply_markup=MAIN_KEYBOARD,
+    )
+
+
+# ============================================================
+# ERROR HANDLER
+# ============================================================
+
+async def error_handler(update, context):
     error = context.error
 
-    if isinstance(error, BadRequest) and "message is not modified" in str(error).lower():
-        log.info("Pesan tidak berubah (diabaikan).")
-        return
-
-    if isinstance(error, TimedOut):
-        log.warning("Request Telegram timeout: %s", error)
-        return
-
-    if isinstance(error, NetworkError):
-        log.warning("Gangguan jaringan Telegram: %s", error)
-        return
-
     if isinstance(error, Forbidden):
-        log.info("Chat tidak dapat diakses (bot diblokir?): %s", error)
-        return
+        log.warning("Bot tidak dapat mengirim pesan: Forbidden")
 
-    try:  # error httpx yang belum dibungkus oleh python-telegram-bot
-        import httpx
+    elif isinstance(error, BadRequest):
+        log.warning("Telegram BadRequest: %s", error)
 
-        if isinstance(error, (httpx.TimeoutException, httpx.TransportError)):
-            log.warning("Gangguan koneksi (%s): %s", type(error).__name__, error)
-            return
-    except ImportError:
-        pass
+    elif isinstance(error, (NetworkError, TimedOut)):
+        log.warning("Gangguan jaringan Telegram: %s", error)
 
-    log.error("Error tidak terduga.", exc_info=error)
-
-    if isinstance(update, Update) and update.effective_message:
-        try:
-            await update.effective_message.reply_text(
-                "Maaf, terjadi kendala. Silakan coba lagi.", reply_markup=MENU
-            )
-        except Exception:  # noqa: BLE001
-            pass
+    else:
+        log.exception(
+            "Terjadi error ketika memproses update:",
+            exc_info=error,
+        )
 
 
-# =========================================================
+# ============================================================
 # MAIN
-# =========================================================
+# ============================================================
 
 def main():
-    global SCHEDULER
-
     if not TOKEN:
-        raise ValueError("TELEGRAM_BOT_TOKEN belum diatur.")
+        raise ValueError(
+            "TELEGRAM_BOT_TOKEN belum ditemukan.\n"
+            "Pastikan file .env berada di root project WisataKP."
+        )
 
-    SCHEDULER = load_scheduler()
-
-    # Muat dataset di awal agar masalah path langsung terlihat di log.
-    events, destinations = load_events(), load_destinations()
-    log.info(
-        "Event: %s | Destinasi: %s",
-        f"{len(events)} baris" if events is not None else "GAGAL DIMUAT",
-        f"{len(destinations)} baris" if destinations is not None else "GAGAL DIMUAT",
-    )
-
-    app = (
-        Application.builder()
-        .token(TOKEN)
-        .connect_timeout(20)
-        .read_timeout(20)
-        .write_timeout(20)
-        .pool_timeout(20)
-        .get_updates_connect_timeout(20)
-        .get_updates_read_timeout(30)
-        .post_init(post_init)
-        .post_shutdown(post_shutdown)
-        .build()
-    )
+    app = Application.builder().token(TOKEN).build()
 
     app.add_handler(CommandHandler("start", start))
-    app.add_handler(CommandHandler("berhenti", berhenti))
-    app.add_handler(CallbackQueryHandler(wisata_callback, pattern=r"^wiscategory_\d+$"))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_menu))
+    app.add_handler(CommandHandler("menu", menu_command))
+    app.add_handler(CommandHandler("stop", stop_command))
+
+    app.add_handler(
+        CallbackQueryHandler(callback_router)
+    )
+
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND,
+            text_router,
+        )
+    )
+
     app.add_error_handler(error_handler)
 
-    log.info("WisataKP Bot sedang berjalan...")
-    app.run_polling(bootstrap_retries=-1)
+    log.info("=" * 50)
+    log.info("WisataKP Telegram Bot aktif")
+    log.info("Project root: %s", PROJECT_ROOT)
+    log.info("=" * 50)
+
+    app.run_polling()
 
 
 if __name__ == "__main__":
