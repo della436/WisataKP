@@ -1363,53 +1363,6 @@ else:
 
         st.divider()
 
-        # SURPRISE ME
-
-        st.subheader("🎲 Surprise Me")
-
-        st.write(
-            "Temukan destinasi pilihan secara acak."
-        )
-
-        if st.button(
-            "🎲 Pilihkan Destinasi",
-            use_container_width=True
-        ):
-
-            st.session_state.surprise_destination = random.choice(
-                destinations["title"].tolist()
-            )
-
-        surprise = st.session_state.surprise_destination
-
-        if surprise:
-
-            surprise_row = get_destination_row(surprise)
-
-            if surprise_row is not None:
-
-                show_destination_card(
-                    surprise_row,
-                    key="surprise_destination_card"
-                )
-
-                if st.button(
-                    "🔄 Reroll",
-                    key="surprise_reroll",
-                    use_container_width=True
-                ):
-
-                    available = destinations[
-                        destinations["title"] != surprise
-                    ]["title"].tolist()
-
-                    if available:
-                        st.session_state.surprise_destination = random.choice(
-                            available
-                        )
-
-                    st.rerun()
-
         # SEARCH RESULTS
 
         if search_active or category_active:
