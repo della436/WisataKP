@@ -473,99 +473,7 @@ total_destinations = len(destinations)
 total_reviews = len(review_raw)
 
 # ============================================================
-# 10. TOP 3 DESTINATIONS - RATING + REVIEW COUNT
-# ============================================================
-
-rating_col = find_column(
-    destinations,
-    [
-        "totalScore",
-        "rating",
-        "average_rating",
-        "avg_rating",
-        "rating_google",
-        "rating_destinasi",
-        "nilai_rating",
-        "score",
-        "stars"
-    ]
-)
-
-review_count_col = find_column(
-    destinations,
-    [
-        "reviewsCount",
-        "review_count",
-        "reviews_count",
-        "jumlah_review",
-        "jumlah_ulasan",
-        "total_review",
-        "total_reviews"
-    ]
-)
-
-top_rating = pd.DataFrame()
-
-if (
-    not destinations.empty
-    and DESTINATION_NAME_COL is not None
-    and rating_col is not None
-    and review_count_col is not None
-):
-
-    top_rating = destinations.copy()
-
-    # Konversi rating ke numerik
-    top_rating[rating_col] = pd.to_numeric(
-        top_rating[rating_col],
-        errors="coerce"
-    )
-
-    # Konversi jumlah review ke numerik
-    top_rating[review_count_col] = pd.to_numeric(
-        top_rating[review_count_col],
-        errors="coerce"
-    ).fillna(0)
-
-    # Hapus rating tidak valid
-    top_rating = top_rating.dropna(
-        subset=[rating_col]
-    )
-
-    top_rating = top_rating[
-        top_rating[rating_col] > 0
-    ]
-
-    # Ranking:
-    # 1. Rating tertinggi
-    # 2. Jumlah review terbanyak jika rating sama
-    top_rating = (
-        top_rating
-        .sort_values(
-            by=[
-                rating_col,
-                review_count_col
-            ],
-            ascending=[
-                False,
-                False
-            ],
-            kind="stable"
-        )
-        .head(3)
-        .reset_index(drop=True)
-    )
-
-    top_rating["ranking"] = range(
-        1,
-        len(top_rating) + 1
-    )
-
-else:
-
-    top_rating = pd.DataFrame()
-# ============================================================
-# 11. SENTIMENT DATA
+# 10. SENTIMENT DATA
 # ============================================================
 
 sentiment_counts = {
@@ -633,7 +541,7 @@ if (
         }
 
 # ============================================================
-# 12. DASHBOARD HEADER
+# 11. DASHBOARD HEADER
 # ============================================================
 
 def section_header(title, caption=""):
@@ -663,7 +571,7 @@ st.html(
 )
 
 # ============================================================
-# 13. KPI SUMMARY
+# 12. KPI SUMMARY
 # ============================================================
 
 section_header(
@@ -727,15 +635,6 @@ with kpi_col1:
 with kpi_col2:
     st.html(kpi_html_2)
 
-# ============================================================
-# 14. TOP 3 HIGHEST RATED DESTINATIONS
-# ============================================================
-
-section_header(
-    "Top 3 Highest Rated Destinations",
-    "Peringkat berdasarkan rating tertinggi dan jumlah "
-    "ulasan sebagai penentu jika rating sama."
-)
 
 # ------------------------------------------------------------
 # CREATE CARD
@@ -813,43 +712,6 @@ def create_rating_card(row, rank):
     """
 
 
-# ------------------------------------------------------------
-# DISPLAY TOP 3
-# URUTAN TAMPIL: RANK 2 - RANK 1 - RANK 3 (podium)
-# ------------------------------------------------------------
-
-if not top_rating.empty:
-
-    if len(top_rating) >= 3:
-        podium_order = [1, 0, 2]
-
-    elif len(top_rating) == 2:
-        podium_order = [1, 0]
-
-    else:
-        podium_order = [0]
-
-    podium_cards = "".join(
-        create_rating_card(top_rating.iloc[index], index + 1)
-        for index in podium_order
-    )
-
-    st.html(
-        f"""
-        <div class="podium podium-{len(podium_order)}">
-            {podium_cards}
-        </div>
-        """
-    )
-
-else:
-
-    st.warning(
-        "Ranking belum dapat ditampilkan. "
-        "Pastikan dataset destinasi memiliki kolom rating "
-        "dan jumlah review."
-    )
-
 # ============================================================
 # 15. SENTIMENT INSIGHT
 # ============================================================
@@ -865,31 +727,148 @@ if not sentiment_raw.empty and SENTIMENT_COL is not None:
         "Positif": {
             "icon": "😊",
             "class_name": "positive",
+            "color": "#36A16A",
         },
         "Netral": {
             "icon": "😐",
             "class_name": "neutral",
+            "color": "#E5A83B",
         },
         "Negatif": {
             "icon": "☹️",
             "class_name": "negative",
+            "color": "#E05C5C",
         },
     }
 
-    sentiment_html = """
-    <div class="sentiment-wrapper">
-    """
+    sentiment_order = [
+        "Positif",
+        "Netral",
+        "Negatif"
+    ]
 
-    for sentiment in ["Positif", "Netral", "Negatif"]:
+    # --------------------------------------------------------
+    # DONUT CHART DATA
+    # --------------------------------------------------------
+
+    sentiment_chart_data = pd.DataFrame({
+        "Sentimen": sentiment_order,
+        "Jumlah": [
+            sentiment_counts[s]
+            for s in sentiment_order
+        ]
+    })
+
+    total_sentiment = sentiment_chart_data["Jumlah"].sum()
+
+    if total_sentiment > 0:
+
+        sentiment_chart_data["Persentase"] = (
+            sentiment_chart_data["Jumlah"]
+            / total_sentiment
+            * 100
+        )
+
+        # ----------------------------------------------------
+        # DONUT CHART - CENTER
+        # ----------------------------------------------------
+
+        donut_chart = (
+    alt.Chart(sentiment_chart_data)
+    .mark_arc(
+        innerRadius=100,
+        outerRadius=165,
+        cornerRadius=4
+    )
+    .encode(
+        theta=alt.Theta(
+            field="Jumlah",
+            type="quantitative"
+        ),
+        color=alt.Color(
+            field="Sentimen",
+            type="nominal",
+            scale=alt.Scale(
+                domain=sentiment_order,
+                range=[
+                    "#36A16A",
+                    "#E5A83B",
+                    "#E05C5C"
+                ]
+            ),
+            legend=None
+        ),
+        tooltip=[
+            alt.Tooltip(
+                "Sentimen:N",
+                title="Sentimen"
+            ),
+            alt.Tooltip(
+                "Jumlah:Q",
+                title="Jumlah Ulasan",
+                format=","
+            ),
+            alt.Tooltip(
+                "Persentase:Q",
+                title="Persentase",
+                format=".1f"
+            )
+        ]
+    )
+    .properties(
+        height=380,
+        background="transparent"
+    )
+    .configure_view(
+        strokeWidth=0
+    )
+)
+
+        # ----------------------------------------------------
+        # CENTER CHART CONTAINER
+        # ----------------------------------------------------
+
+        chart_left, chart_center, chart_right = st.columns(
+            [1, 2, 1]
+        )
+
+        with chart_center:
+
+            st.altair_chart(
+                donut_chart,
+                use_container_width=True
+            )
+
+    # --------------------------------------------------------
+    # SENTIMENT CARDS
+    # --------------------------------------------------------
+
+    sentiment_col1, sentiment_col2, sentiment_col3 = (
+        st.columns(3, gap="medium")
+    )
+
+    sentiment_columns = [
+        sentiment_col1,
+        sentiment_col2,
+        sentiment_col3
+    ]
+
+    for sentiment, column in zip(
+        sentiment_order,
+        sentiment_columns
+    ):
 
         config = sentiment_config[sentiment]
+
         count = sentiment_counts[sentiment]
+
         percentage = sentiment_percentages[sentiment]
 
-        sentiment_html += f"""
+        sentiment_html = f"""
         <div class="sentiment-item {config['class_name']}">
 
             <div class="sentiment-item-top">
+
                 <div class="sentiment-emoji">
                     {config['icon']}
                 </div>
@@ -897,6 +876,7 @@ if not sentiment_raw.empty and SENTIMENT_COL is not None:
                 <div class="sentiment-name">
                     {sentiment}
                 </div>
+
             </div>
 
             <div class="sentiment-data">
@@ -916,6 +896,7 @@ if not sentiment_raw.empty and SENTIMENT_COL is not None:
             </div>
 
             <div class="sentiment-stat">
+
                 <div class="sentiment-stat-value">
                     {percentage:.1f}%
                 </div>
@@ -923,14 +904,15 @@ if not sentiment_raw.empty and SENTIMENT_COL is not None:
                 <div class="sentiment-stat-label">
                     dari data berlabel
                 </div>
+
             </div>
 
         </div>
         """
 
-    sentiment_html += "</div>"
+        with column:
 
-    st.html(sentiment_html)
+            st.html(sentiment_html)
 
 else:
 
