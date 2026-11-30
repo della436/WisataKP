@@ -587,20 +587,26 @@ async def error_handler(update, context):
         log.exception("Error saat memproses update", exc_info=error)
 
 
-
-# Fungsi utama untuk memvalidasi token, membangun aplikasi Telegram, memasang handler, dan menjalankan polling.
 def main():
+    # Memastikan token bot tersedia
     if not TOKEN:
-        raise ValueError("TELEGRAM_BOT_TOKEN belum ditemukan. Pastikan .env berada di root project.")
+        raise ValueError("TELEGRAM_BOT_TOKEN belum ditemukan.")
+
+    # Membuat aplikasi Telegram Bot
     app = Application.builder().token(TOKEN).build()
-    # Mendaftarkan perintah Telegram dan handler untuk pesan, tombol, serta error.
+
+    # Mendaftarkan perintah dan pesan yang diterima bot
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("menu", menu_command))
     app.add_handler(CommandHandler("stop", stop_command))
     app.add_handler(CallbackQueryHandler(callback_router))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, text_router))
+
+    # Menangani error
     app.add_error_handler(error_handler)
-    log.info("WisataKP Telegram Bot berjalan. Root: %s", PROJECT_ROOT)
+
+    # Menjalankan bot
+    print("WisataKP Telegram Bot berjalan...")
     app.run_polling()
 
 

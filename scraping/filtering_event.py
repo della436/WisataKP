@@ -1,24 +1,33 @@
+"""
+Filtering + ekstraksi + validasi event wisata Kulon Progo (satu file).
 
-import pandas as pd
+Alur:
+  artikel_raw.csv   -> pilih artikel yang berupa event
+                    -> ambil tanggal, lokasi, kategori (regex)
+                    -> event_valid.csv   (tanggal ditemukan)
+                       event_review.csv  (tanggal tidak ditemukan)
+                       event_rejected.csv (bukan event)
+
+Jalankan dari root project: python -m scraping.filtering_event
+"""
+
+import html
 import re
 from pathlib import Path
 
-# =========================================================
-# CONFIGURATION
-# Jalankan script dari root project WisataKP
-# =========================================================
+import pandas as pd
 
-INPUT_FILE = "data/events/event_wisata.csv"
-
-OUTPUT_CANDIDATE = "data/events/event_candidates.csv"
+INPUT_FILE = "data/scraping/artikel_raw.csv"
+OUTPUT_VALID = "data/events/event_valid.csv"
+OUTPUT_REVIEW = "data/events/event_review.csv"
 OUTPUT_REJECTED = "data/events/event_rejected.csv"
 
 
 # =========================================================
-# 1. KEYWORD EVENT
+# 1. DAFTAR KATA KUNCI
 # =========================================================
 
-KEYWORDS_EVENT_KUAT = [
+EVENT_KUAT = [
     "festival", "karnaval", "kirab", "pawai", "parade",
     "konser", "pentas seni", "pertunjukan", "pagelaran",
     "gelar budaya", "gelar seni", "lomba", "kompetisi",
@@ -30,15 +39,10 @@ KEYWORDS_EVENT_KUAT = [
     "larung", "sedekah bumi", "bersih desa",
     "upacara adat", "touring", "fam trip",
     "familiarization trip", "travel fair", "sport tourism",
-    "tuk tumuwuh", "gelar karya"
+    "tuk tumuwuh", "gelar karya",
 ]
 
-
-# =========================================================
-# 2. KEYWORD KONTEKS EVENT
-# =========================================================
-
-KEYWORDS_KONTEKS = [
+KONTEKS = [
     "diselenggarakan", "dilaksanakan", "berlangsung",
     "digelar", "akan digelar", "akan berlangsung",
     "diadakan", "peserta", "pengunjung", "wisatawan",
@@ -46,22 +50,10 @@ KEYWORDS_KONTEKS = [
     "rangkaian acara", "agenda", "atraksi",
     "pembukaan", "penutupan", "start", "finish",
     "kategori", "hadiah", "pendaftaran",
-    "lokasi kegiatan", "panggung", "acara"
+    "lokasi kegiatan", "panggung", "acara",
 ]
 
-
-KEYWORDS_UMUM = [
-    "event", "acara", "kegiatan", "perayaan",
-    "peringatan", "tradisi", "hiburan", "musik",
-    "tari", "budaya", "wisata"
-]
-
-
-# =========================================================
-# 3. KEYWORD ADMINISTRATIF
-# =========================================================
-
-KEYWORDS_ADMINISTRATIF = [
+ADMINISTRATIF = [
     "rapat", "rapat koordinasi", "rakor",
     "evaluasi", "monitoring", "pemantauan",
     "pengawasan", "audiensi", "kunjungan kerja",
@@ -72,174 +64,79 @@ KEYWORDS_ADMINISTRATIF = [
     "penandatanganan", "sosialisasi",
     "administrasi", "koordinasi internal",
     "penyusunan laporan", "penyusunan program",
-    "forum perangkat daerah", "forum opd"
+    "forum perangkat daerah", "forum opd",
 ]
 
-
-# =========================================================
-# 4. KEYWORD AKTIVITAS WISATA BIASA
-# =========================================================
-
-KEYWORDS_AKTIVITAS_BIASA = [
+AKTIVITAS_BIASA = [
     "memadati", "ramai dikunjungi",
     "jumlah pengunjung", "kunjungan wisatawan",
     "wisatawan meningkat", "pengunjung meningkat",
     "libur panjang", "libur lebaran",
     "libur natal", "libur tahun baru",
-    "aktivitas wisata", "berwisata", "berlibur"
+    "aktivitas wisata", "berwisata", "berlibur",
 ]
 
-
-# =========================================================
-# 5. KEYWORD KATEGORI EVENT
-# =========================================================
-
-KATEGORI_KEYWORDS = {
-    "budaya": [
-        "budaya", "tradisi", "adat", "rasulan",
-        "merti desa", "grebeg", "kirab", "wayang",
-        "karawitan"
-    ],
-
-    "seni": [
-        "seni", "pentas", "pertunjukan", "pagelaran",
-        "tari", "bendrongan", "gamelan"
-    ],
-
-    "kuliner": [
-        "kuliner", "makanan", "masakan", "kopi",
-        "bazar makanan"
-    ],
-
-    "olahraga": [
-        "maraton", "marathon", "half marathon",
-        "fun run", "jalan sehat", "race",
-        "turnamen", "kejuaraan", "sport"
-    ],
-
-    "alam dan lingkungan": [
-        "penanaman", "bibit", "lingkungan",
-        "bersih desa", "sedekah bumi"
-    ],
-
-    "pameran dan perdagangan": [
-        "pameran", "bazar", "bazaar",
-        "travel fair", "pasar rakyat"
-    ],
-
-    "hiburan": [
-        "konser", "musik", "festival", "karnaval",
-        "parade", "lomba", "kompetisi",
-        "camping", "glamping", "outbound"
-    ]
+KATEGORI = {
+    "budaya": ["budaya", "tradisi", "adat", "rasulan", "merti desa",
+               "grebeg", "kirab", "wayang", "karawitan"],
+    "seni": ["seni", "pentas", "pertunjukan", "pagelaran",
+             "tari", "bendrongan", "gamelan"],
+    "kuliner": ["kuliner", "makanan", "masakan", "kopi", "bazar makanan"],
+    "olahraga": ["maraton", "marathon", "half marathon", "fun run",
+                 "jalan sehat", "race", "turnamen", "kejuaraan", "sport"],
+    "alam dan lingkungan": ["penanaman", "bibit", "lingkungan",
+                            "bersih desa", "sedekah bumi"],
+    "pameran dan perdagangan": ["pameran", "bazar", "bazaar",
+                                "travel fair", "pasar rakyat"],
+    "hiburan": ["konser", "musik", "festival", "karnaval", "parade",
+                "lomba", "kompetisi", "camping", "glamping", "outbound"],
 }
 
 
 # =========================================================
-# 6. UTILITAS NORMALISASI TEKS
+# 2. UTILITAS
 # =========================================================
 
-def normalisasi_teks(teks):
+def normalisasi(teks):
     if pd.isna(teks):
         return ""
-
-    teks = str(teks).lower()
-    teks = re.sub(r"\s+", " ", teks)
-
-    return teks.strip()
+    return re.sub(r"\s+", " ", str(teks).lower()).strip()
 
 
-def cari_keyword(teks, daftar_keyword):
-    ditemukan = []
-
-    for keyword in daftar_keyword:
-        pattern = (
-            r"(?<!\w)"
-            + re.escape(keyword.lower())
-            + r"(?!\w)"
-        )
-
-        if re.search(pattern, teks):
-            ditemukan.append(keyword)
-
-    return ditemukan
+def cari_keyword(teks, daftar):
+    """Kata kunci dari daftar yang muncul sebagai kata utuh di teks."""
+    return [
+        k for k in daftar
+        if re.search(r"(?<!\w)" + re.escape(k) + r"(?!\w)", teks)
+    ]
 
 
 def bersihkan_judul(judul):
-    """
-    Menggunakan judul artikel sebagai nama sementara.
-    Tidak membuat nama event baru.
-    """
-
+    """Ubah HTML entity (&ndash; dll), rapikan spasi, buang awalan 'Kulon Progo -'."""
     if pd.isna(judul):
         return ""
-
-    hasil = str(judul).strip()
-
-    hasil = hasil.replace("&ndash;", "–")
-    hasil = hasil.replace("&mdash;", "—")
-    hasil = hasil.replace("&nbsp;", " ")
-    hasil = hasil.replace("&amp;", "&")
-    hasil = hasil.replace("&quot;", '"')
-    hasil = hasil.replace("&#39;", "'")
-
-    hasil = re.sub(r"\s+", " ", hasil).strip()
-
-    hasil = re.sub(
-        r"^(kulon\s+progo\s*[-–:]\s*)",
-        "",
-        hasil,
-        flags=re.I
-    )
-
-    return hasil
+    hasil = re.sub(r"\s+", " ", html.unescape(str(judul))).strip()
+    return re.sub(r"^kulon\s+progo\s*[-–:]\s*", "", hasil, flags=re.I)
 
 
 # =========================================================
-# 7. EKSTRAKSI TANGGAL EVENT
-# Tidak menggunakan tanggal publikasi artikel
+# 3. EKSTRAKSI TANGGAL, LOKASI, KATEGORI
 # =========================================================
 
-MONTH_PATTERN = (
-    r"januari|jan|februari|feb|maret|mar|"
-    r"april|apr|mei|juni|jun|juli|jul|"
-    r"agustus|agu|agust|september|sep|"
-    r"oktober|okt|november|nov|desember|des"
+BULAN = (
+    r"januari|jan|februari|feb|maret|mar|april|apr|mei|juni|jun|"
+    r"juli|jul|agustus|agu|agust|september|sep|oktober|okt|"
+    r"november|nov|desember|des"
 )
 
-DATE_PATTERNS = [
-    rf"\b\d{{1,2}}\s+(?:{MONTH_PATTERN})\s+\d{{4}}\b",
-
-    rf"\b(?:{MONTH_PATTERN})\s+\d{{1,2}},?\s+\d{{4}}\b",
-
-    r"\b\d{1,2}[/-]\d{1,2}[/-]\d{4}\b",
-
-    rf"\b\d{{1,2}}\s+(?:{MONTH_PATTERN})\b"
+POLA_TANGGAL = [
+    rf"\b\d{{1,2}}\s+(?:{BULAN})\s+\d{{4}}\b",        # 12 Desember 2026
+    rf"\b(?:{BULAN})\s+\d{{1,2}},?\s+\d{{4}}\b",      # Desember 12, 2026
+    r"\b\d{1,2}[/-]\d{1,2}[/-]\d{4}\b",               # 12/12/2026
+    rf"\b\d{{1,2}}\s+(?:{BULAN})\b",                  # 12 Desember (tanpa tahun)
 ]
 
-
-def ekstrak_tanggal_event(teks):
-    """
-    Mengambil tanggal yang tertulis secara eksplisit
-    dalam judul atau ringkasan.
-
-    Jika tidak ditemukan, hasil dikosongkan.
-    """
-
-    for pattern in DATE_PATTERNS:
-        match = re.search(pattern, teks, flags=re.I)
-
-        if match:
-            return match.group(0).strip()
-
-    return ""
-
-
-# =========================================================
-# 8. EKSTRAKSI LOKASI EVENT
-# =========================================================
-
-LOCATION_PATTERNS = [
+POLA_LOKASI = [
     r"(?:bertempat\s+di|berlokasi\s+di|"
     r"lokasi(?:\s+acara|\s+kegiatan)?\s*[:=]\s*|"
     r"digelar\s+di|diselenggarakan\s+di|"
@@ -250,474 +147,138 @@ LOCATION_PATTERNS = [
     r"Gua|Goa|Hutan|Taman|Desa|Kalurahan|Kecamatan|"
     r"Kawasan|Amphitheatre|Amphiteater|Gedung|Stadion|"
     r"Pasar|Embung|Bukit|Puncak|Boro|Wates|Nanggulan)"
-    r"[^.;\n]{0,80})"
+    r"[^.;\n]{0,80})",
 ]
 
 
-def ekstrak_lokasi_event(teks):
-    """
-    Mengambil lokasi berdasarkan pola penyebutan
-    tempat dalam artikel.
-
-    Lokasi hasil ekstraksi belum dianggap valid
-    sebelum pemeriksaan.
-    """
-
-    for pattern in LOCATION_PATTERNS:
-        match = re.search(pattern, teks, flags=re.I)
-
-        if match:
-            lokasi = match.group(1).strip(" ,:-")
-
-            lokasi = re.split(
-                r"\b(?:yang|dengan|serta|dan|pada|sebagai|untuk)\b",
-                lokasi,
-                maxsplit=1,
-                flags=re.I
-            )[0]
-
-            lokasi = re.sub(
-                r"\s+",
-                " ",
-                lokasi
-            ).strip(" ,:-")
-
-            if lokasi:
-                return lokasi
-
+def ekstrak_tanggal(teks):
+    for pola in POLA_TANGGAL:
+        m = re.search(pola, teks, flags=re.I)
+        if m:
+            return m.group(0).strip()
     return ""
 
 
-# =========================================================
-# 9. EKSTRAKSI KATEGORI EVENT
-# =========================================================
+def ekstrak_lokasi(teks):
+    for pola in POLA_LOKASI:
+        m = re.search(pola, teks, flags=re.I)
+        if m:
+            lokasi = m.group(1).strip(" ,:-")
+            lokasi = re.split(
+                r"\b(?:yang|dengan|serta|dan|pada|sebagai|untuk)\b",
+                lokasi, maxsplit=1, flags=re.I,
+            )[0]
+            lokasi = re.sub(r"\s+", " ", lokasi).strip(" ,:-")
+            if lokasi:
+                return lokasi
+    return ""
+
 
 def ekstrak_kategori(teks):
-    teks_norm = normalisasi_teks(teks)
-
-    kategori_ditemukan = []
-
-    for kategori, keywords in KATEGORI_KEYWORDS.items():
-        if cari_keyword(teks_norm, keywords):
-            kategori_ditemukan.append(kategori)
-
-    if kategori_ditemukan:
-        return ", ".join(kategori_ditemukan)
-
-    return "belum_teridentifikasi"
+    ditemukan = [k for k, kata in KATEGORI.items() if cari_keyword(teks, kata)]
+    return ", ".join(ditemukan) if ditemukan else "belum_teridentifikasi"
 
 
 # =========================================================
-# 10. FILTERING EVENT
+# 4. KEPUTUSAN: EVENT ATAU BUKAN
 # =========================================================
 
-def proses_filtering(judul, ringkasan):
+def cek_event(judul, ringkasan):
+    """Return (lolos, alasan)."""
+    j = normalisasi(judul)
+    teks = f"{j} {normalisasi(ringkasan)}"
 
-    judul_norm = normalisasi_teks(judul)
-    ringkasan_norm = normalisasi_teks(ringkasan)
+    kuat_judul = cari_keyword(j, EVENT_KUAT)
+    kuat_teks = cari_keyword(teks, EVENT_KUAT)
+    konteks = cari_keyword(teks, KONTEKS)
 
-    teks = f"{judul_norm} {ringkasan_norm}".strip()
+    # Lolos jika ada kata event di judul, atau ada kata event di isi
+    # yang didukung minimal 2 kata konteks kegiatan.
+    if not (kuat_judul or (kuat_teks and len(konteks) >= 2)):
+        return False, "Tidak memenuhi indikator event"
 
-    kw_judul = cari_keyword(
-        judul_norm,
-        KEYWORDS_EVENT_KUAT
-    )
+    # Pengecualian hanya berlaku bila judul TIDAK memuat kata event.
+    if not kuat_judul:
+        if cari_keyword(j, ADMINISTRATIF):
+            return False, "Dominan administratif"
+        if cari_keyword(teks, AKTIVITAS_BIASA):
+            return False, "Keramaian kunjungan biasa"
 
-    kw_event = cari_keyword(
-        teks,
-        KEYWORDS_EVENT_KUAT
-    )
-
-    kw_konteks = cari_keyword(
-        teks,
-        KEYWORDS_KONTEKS
-    )
-
-    kw_umum = cari_keyword(
-        teks,
-        KEYWORDS_UMUM
-    )
-
-    kw_admin_judul = cari_keyword(
-        judul_norm,
-        KEYWORDS_ADMINISTRATIF
-    )
-
-    kw_admin_artikel = cari_keyword(
-        teks,
-        KEYWORDS_ADMINISTRATIF
-    )
-
-    kw_aktivitas = cari_keyword(
-        teks,
-        KEYWORDS_AKTIVITAS_BIASA
-    )
-
-    # -----------------------------------------------------
-    # Aturan dasar filtering
-    # -----------------------------------------------------
-
-    lolos = (
-        bool(kw_judul)
-        or (
-            bool(kw_event)
-            and len(kw_konteks) >= 2
-        )
-    )
-
-    if kw_judul:
-        alasan = "Keyword event kuat ditemukan pada judul"
-
-    elif lolos:
-        alasan = "Keyword event dan konteks kegiatan ditemukan"
-
-    else:
-        alasan = "Tidak memenuhi indikator event"
-
-
-    # -----------------------------------------------------
-    # Pengecualian berita administratif
-    # -----------------------------------------------------
-
-    if lolos and kw_admin_judul and not kw_judul:
-
-        lolos = False
-
-        alasan = "Dikecualikan karena dominan administratif"
-
-
-    # -----------------------------------------------------
-    # Pengecualian aktivitas wisata biasa
-    # -----------------------------------------------------
-
-    if lolos and kw_aktivitas and not kw_judul:
-
-        lolos = False
-
-        alasan = (
-            "Dikecualikan karena membahas aktivitas "
-            "atau keramaian kunjungan biasa"
-        )
-
-
-    # -----------------------------------------------------
-    # Hasil filtering
-    # -----------------------------------------------------
-
-    hasil = {
-        "keyword_judul": ", ".join(kw_judul),
-
-        "keyword_event_ditemukan": ", ".join(kw_event),
-
-        "keyword_konteks": ", ".join(kw_konteks),
-
-        "keyword_umum": ", ".join(kw_umum),
-
-        "keyword_administratif": ", ".join(kw_admin_artikel),
-
-        "keyword_aktivitas_biasa": ", ".join(kw_aktivitas),
-
-        "jumlah_keyword_event": len(kw_event),
-
-        "alasan_filtering": alasan,
-
-        "status_filtering": (
-            "kandidat_event"
-            if lolos
-            else "ditolak"
-        )
-    }
-
-    return lolos, hasil, teks
+    return True, "Lolos"
 
 
 # =========================================================
-# 11. EKSTRAKSI INFORMASI EVENT
+# 5. PROSES SATU ARTIKEL
 # =========================================================
 
-def proses_ekstraksi(judul, ringkasan, teks):
+def proses_artikel(row):
+    """Ekstrak data event dari artikel yang lolos, lalu tentukan status."""
+    judul = row.get("judul", "")
+    ringkasan = row.get("ringkasan", "")
+    teks = f"{judul} {ringkasan}"
 
-    nama_event = bersihkan_judul(judul)
+    tanggal = ekstrak_tanggal(teks)
+    deskripsi = "" if pd.isna(ringkasan) else str(ringkasan).strip()
 
-    tanggal_event = ekstrak_tanggal_event(teks)
-
-    lokasi_event = ekstrak_lokasi_event(
-        f"{judul} {ringkasan}"
-    )
-
-    kategori_event = ekstrak_kategori(teks)
-
-    deskripsi_event = (
-        str(ringkasan).strip()
-        if not pd.isna(ringkasan)
-        else ""
-    )
-
-    # -----------------------------------------------------
-    # Pemeriksaan kelengkapan ekstraksi
-    # -----------------------------------------------------
-
-    catatan = []
-
-    if not tanggal_event:
-        catatan.append("tanggal_event_tidak_ditemukan")
-
-    if not lokasi_event:
-        catatan.append("lokasi_event_tidak_ditemukan")
-
-    if kategori_event == "belum_teridentifikasi":
-        catatan.append("kategori_perlu_verifikasi")
-
-    if "..." in nama_event or "…" in nama_event:
-        catatan.append("judul_event_mungkin_terpotong")
-
-    if not deskripsi_event:
-        catatan.append("deskripsi_tidak_tersedia")
-
-
-    if catatan:
-        status_ekstraksi = "perlu_verifikasi"
-        catatan_ekstraksi = "; ".join(catatan)
-
-    else:
-        # Data tetap perlu pemeriksaan manusia,
-        # walaupun field ekstraksi berhasil ditemukan.
-        status_ekstraksi = "perlu_verifikasi"
-        catatan_ekstraksi = "hasil_rule_based_perlu_diperiksa"
-
+    # Satu-satunya syarat 'valid': tanggal ditemukan.
+    # Lokasi tidak wajib (pesan reminder punya teks cadangan).
+    status = "valid" if tanggal else "perlu_review"
+    catatan = "" if tanggal else "Tanggal event tidak ditemukan"
 
     return {
-        "nama_event": nama_event,
-
-        "tanggal_event_ekstrak": tanggal_event,
-
-        "lokasi_event_ekstrak": lokasi_event,
-
-        "kategori_event_ekstrak": kategori_event,
-
-        "deskripsi_event": deskripsi_event,
-
-        "status_ekstraksi": status_ekstraksi,
-
-        "catatan_ekstraksi": catatan_ekstraksi
+        "nama_event": bersihkan_judul(judul),
+        "tanggal_event_ekstrak": tanggal,
+        "lokasi_event_ekstrak": ekstrak_lokasi(teks),
+        "kategori_event_ekstrak": ekstrak_kategori(normalisasi(teks)),
+        "deskripsi_event": deskripsi,
+        "status_validasi": status,
+        "catatan_validasi": catatan,
     }
 
 
 # =========================================================
-# 12. PROSES SELURUH ARTIKEL
-# FILTERING + EKSTRAKSI
-# =========================================================
-
-def proses_artikel(df):
-
-    kandidat = []
-    ditolak = []
-
-    for _, row in df.iterrows():
-
-        judul_asli = row.get("judul", "")
-
-        ringkasan_asli = row.get("ringkasan", "")
-
-
-        # =================================================
-        # FILTERING
-        # =================================================
-
-        lolos, hasil_filtering, teks = proses_filtering(
-            judul_asli,
-            ringkasan_asli
-        )
-
-
-        # Data artikel asli dipertahankan
-        data = row.to_dict()
-
-        data.update(hasil_filtering)
-
-
-        # =================================================
-        # EKSTRAKSI HANYA UNTUK ARTIKEL KANDIDAT
-        # =================================================
-
-        if lolos:
-
-            hasil_ekstraksi = proses_ekstraksi(
-                judul_asli,
-                ringkasan_asli,
-                teks
-            )
-
-            data.update(hasil_ekstraksi)
-
-            kandidat.append(data)
-
-        else:
-
-            ditolak.append(data)
-
-
-    df_kandidat = pd.DataFrame(kandidat)
-
-    df_ditolak = pd.DataFrame(ditolak)
-
-    return df_kandidat, df_ditolak
-
-
-# =========================================================
-# 13. MAIN PROGRAM
+# 6. MAIN
 # =========================================================
 
 def main():
-
-    print("=" * 65)
-
-    print("FILTERING & EKSTRAKSI EVENT WISATA KULON PROGO")
-
-    print("=" * 65)
-
-
-    # -----------------------------------------------------
-    # Periksa file input
-    # -----------------------------------------------------
-
-    input_path = Path(INPUT_FILE)
-
-    if not input_path.exists():
-
+    path = Path(INPUT_FILE)
+    if not path.exists():
         print(f"File input tidak ditemukan: {INPUT_FILE}")
-
-        print("Pastikan script dijalankan dari root project WisataKP.")
-
+        print("Jalankan dari root project WisataKP.")
         return
 
-
-    # -----------------------------------------------------
-    # Baca dataset
-    # -----------------------------------------------------
-
-    df = pd.read_csv(
-        input_path,
-        encoding="utf-8-sig"
-    )
-
-    print(f"Jumlah artikel awal : {len(df)}")
-
-
+    df = pd.read_csv(path, encoding="utf-8-sig")
     if df.empty:
-
         print("Data input kosong.")
-
         return
 
+    valid, review, ditolak = [], [], []
 
-    # -----------------------------------------------------
-    # Proses filtering dan ekstraksi
-    # -----------------------------------------------------
+    for _, row in df.iterrows():
+        data = row.to_dict()
+        lolos, alasan = cek_event(row.get("judul"), row.get("ringkasan"))
 
-    df_kandidat, df_ditolak = proses_artikel(df)
+        if not lolos:
+            data["alasan_filtering"] = alasan
+            ditolak.append(data)
+            continue
 
+        data.update(proses_artikel(row))
+        (valid if data["status_validasi"] == "valid" else review).append(data)
 
-    # -----------------------------------------------------
-    # Hapus duplikat berdasarkan URL
-    # -----------------------------------------------------
+    hasil = {OUTPUT_VALID: valid, OUTPUT_REVIEW: review, OUTPUT_REJECTED: ditolak}
+    for file, baris in hasil.items():
+        Path(file).parent.mkdir(parents=True, exist_ok=True)
+        out = pd.DataFrame(baris)
+        if "url" in out.columns:
+            out = out.drop_duplicates(subset="url")
+        out.to_csv(file, index=False, encoding="utf-8-sig")
 
-    if "url" in df_kandidat.columns and not df_kandidat.empty:
+    print(f"Artikel masuk : {len(df)}")
+    print(f"Valid         : {len(valid)}  -> {OUTPUT_VALID}")
+    print(f"Perlu review  : {len(review)}  -> {OUTPUT_REVIEW}")
+    print(f"Ditolak       : {len(ditolak)}  -> {OUTPUT_REJECTED}")
 
-        df_kandidat = df_kandidat.drop_duplicates(
-            subset="url"
-        )
-
-
-    if "url" in df_ditolak.columns and not df_ditolak.empty:
-
-        df_ditolak = df_ditolak.drop_duplicates(
-            subset="url"
-        )
-
-
-    # -----------------------------------------------------
-    # Siapkan folder output
-    # -----------------------------------------------------
-
-    Path(OUTPUT_CANDIDATE).parent.mkdir(
-        parents=True,
-        exist_ok=True
-    )
-
-    Path(OUTPUT_REJECTED).parent.mkdir(
-        parents=True,
-        exist_ok=True
-    )
-
-
-    # -----------------------------------------------------
-    # Simpan hasil
-    # -----------------------------------------------------
-
-    df_kandidat.to_csv(
-        OUTPUT_CANDIDATE,
-        index=False,
-        encoding="utf-8-sig"
-    )
-
-    df_ditolak.to_csv(
-        OUTPUT_REJECTED,
-        index=False,
-        encoding="utf-8-sig"
-    )
-
-
-    # -----------------------------------------------------
-    # Ringkasan hasil
-    # -----------------------------------------------------
-
-    print("-" * 65)
-
-    print(f"Artikel kandidat event : {len(df_kandidat)}")
-
-    print(f"Artikel ditolak       : {len(df_ditolak)}")
-
-    print(f"Output kandidat       : {OUTPUT_CANDIDATE}")
-
-    print(f"Output ditolak        : {OUTPUT_REJECTED}")
-
-    print("=" * 65)
-
-
-    # -----------------------------------------------------
-    # Preview hasil kandidat
-    # -----------------------------------------------------
-
-    if not df_kandidat.empty:
-
-        preview_cols = [
-            "judul",
-            "nama_event",
-            "tanggal_event_ekstrak",
-            "lokasi_event_ekstrak",
-            "kategori_event_ekstrak",
-            "status_ekstraksi"
-        ]
-
-        preview_cols = [
-            col for col in preview_cols
-            if col in df_kandidat.columns
-        ]
-
-        print("\nContoh hasil kandidat:\n")
-
-        print(
-            df_kandidat[preview_cols]
-            .head(10)
-            .to_string(index=False)
-        )
-
-
-# =========================================================
-# ENTRY POINT
-# =========================================================
 
 if __name__ == "__main__":
-
     main()

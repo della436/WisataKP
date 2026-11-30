@@ -19,8 +19,6 @@ from telegram.error import Forbidden, TelegramError
 
 from scraping import scraper_event
 from scraping import filtering_event
-from scraping import validation_event
-
 
 # =========================================================
 # KONFIGURASI
@@ -769,8 +767,12 @@ def cek_kesiapan_notifikasi():
 # FUNGSI SCRAPING
 # =========================================================
 
+# =========================================================
+# FUNGSI SCRAPING
+# =========================================================
+
 def jalankan_scraping():
-    """Menjalankan seluruh pipeline pembaruan data event."""
+    """Memperbarui data event: scrape artikel baru, lalu saring jadi event."""
 
     logging.info("=" * 50)
     logging.info("Memulai pipeline scraping event WisataKP")
@@ -779,20 +781,12 @@ def jalankan_scraping():
     try:
 
         # 1. Scraping artikel
-        logging.info("[1/4] Scraping artikel...")
+        logging.info("[1/2] Scraping artikel...")
         scraper_event.scrape_incremental()
 
-        # 2. Ekstraksi kandidat event
-        logging.info("[2/4] Ekstraksi kandidat event...")
-        scraper_event.extract_event_candidates()
-
-        # 3. Filtering
-        logging.info("[3/4] Filtering event...")
+        # 2. Filtering + validasi tanggal
+        logging.info("[2/2] Filtering event...")
         filtering_event.main()
-
-        # 4. Validasi
-        logging.info("[4/4] Validasi event...")
-        validation_event.main()
 
         logging.info("Pipeline scraping berhasil.")
 
@@ -802,7 +796,6 @@ def jalankan_scraping():
             "Pipeline scraping gagal: %s",
             error
         )
-
 
 # =========================================================
 # PENGATURAN JADWAL
